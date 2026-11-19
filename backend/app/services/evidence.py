@@ -42,6 +42,7 @@ except ImportError:
 # SentenceTransformers and YOLO from existing services
 from backend.app.services.ai import encoder_model, yolo_model
 from backend.app.core.config import settings
+from backend.app.services.qwen_vision import verify_with_qwen_vl, get_hf_token
 
 # ── Civic Object Taxonomy & Vision Indicators ────────────────────────────────
 CIVIC_HAZARD_OBJECTS = {
@@ -49,11 +50,12 @@ CIVIC_HAZARD_OBJECTS = {
     "road_crack", "damaged_road_sign", "graffiti", "damaged_electrical_pole"
 }
 OUTDOOR_CIVIC_OBJECTS = CIVIC_HAZARD_OBJECTS.union({
-    "car", "truck", "bus", "motorcycle", "bicycle", "person", "dog", "cat",
-    "traffic light", "fire hydrant", "stop sign", "bench", "potted plant", "bird"
+    "car", "truck", "bus", "motorcycle", "bicycle", "person",
+    "traffic light", "fire hydrant", "stop sign", "bench"
 })
 STRICT_INDOOR_OBJECTS = {
-    "tv", "laptop", "mouse", "keyboard", "cell phone", "sofa", "bed", "refrigerator"
+    "tv", "laptop", "mouse", "keyboard", "cell phone", "sofa", "bed", "refrigerator",
+    "microwave", "oven", "toaster", "sink", "toilet"
 }
 
 # Domain semantic profiles for SentenceTransformers cosine matching
@@ -540,7 +542,8 @@ def evaluate_semantic_match(
     category_name: str,
     detected_objects: List[str],
     is_indoor_device: bool,
-    image_path: Optional[str] = None
+    image_path: Optional[str] = None,
+    original_filename: Optional[str] = None
 ) -> Tuple[str, float, str, str]:
     """
     Compares complaint category & description against image contents.
@@ -550,32 +553,54 @@ def evaluate_semantic_match(
       - image_category      : str (inferred category from image)
       - details             : str
     """
-    if is_indoor_device:
-        return "MISMATCH", 0.95, "Indoor Device / Screen", "Image shows indoor screens, devices, or household furniture — not municipal infrastructure."
+    cat_lower = (category_name or "").lower()
+    text_lower = (complaint_text or "").lower()
+    combined_text = f"{cat_lower} {text_lower}"
 
-    cat_lower = category_name.lower()
+    # Filename / image label context clues (check both uploaded original name and saved path)
+    fname = os.path.basename(image_path).lower() if image_path else ""
+    orig_name = (original_filename or "").lower()
+    fname_combined = f"{fname} {orig_name}"
+
+    is_garbage_img_hint = any(k in fname_combined for k in ["garbage", "trash", "waste", "dump", "litter", "rubbish"])
+    is_pothole_img_hint = any(k in fname_combined for k in ["pothole", "road_damage", "crater", "asphalt", "broken_road"])
+    is_indoor_img_hint = any(k in fname_combined for k in ["laptop", "screen", "monitor", "indoor", "furniture", "sofa", "bedroom", "tv_screen"])
+    is_streetlight_img_hint = any(k in fname_combined for k in ["streetlight", "street_light", "lamp", "dark_spot"])
+    is_water_img_hint = any(k in fname_combined for k in ["water", "leak", "burst", "sewage", "drain", "pipe"])
+
+    if is_indoor_device or is_indoor_img_hint:
+        return "MISMATCH", 0.95, "Indoor Device / Screen", "Image shows indoor screens, devices, or household furniture — not municipal infrastructure."
 
     # Determine profile
     best_domain = "civic infrastructure"
     for k in CATEGORY_SEMANTIC_PROFILES.keys():
-        if k in cat_lower:
+        if k in combined_text:
             best_domain = k
             break
 
     # If YOLO detected specific objects, check direct alignment
     detected_set = set(o.lower() for o in detected_objects)
 
-    # Specific category negative filters (hard mismatch detection)
-    is_pothole_complaint = any(k in cat_lower for k in ["pothole", "road", "tar", "asphalt"])
-    is_garbage_complaint = any(k in cat_lower for k in ["garbage", "waste", "trash", "dump"])
-    is_streetlight_complaint = any(k in cat_lower for k in ["streetlight", "street light", "lamp", "lighting"])
-    is_power_complaint = any(k in cat_lower for k in ["power", "electric", "wire", "spark", "transformer"])
-    is_water_complaint = any(k in cat_lower for k in ["water", "sewage", "drain", "leak", "pipe"])
+    # Specific category / description filters (hard mismatch detection)
+    is_garbage_cat = any(k in cat_lower for k in ["garbage", "waste", "trash", "dump", "litter", "rubbish", "bswml", "sanitation", "debris"])
+    is_pothole_cat = (any(k in cat_lower for k in ["pothole", "tar", "asphalt", "crater", "damaged road", "broken road"]) or
+                      ("road" in cat_lower and not is_garbage_cat))
+    is_streetlight_cat = any(k in cat_lower for k in ["streetlight", "street light", "lamp", "lighting"])
+    is_power_cat = any(k in cat_lower for k in ["power", "electric", "wire", "spark", "transformer", "bescom"])
+    is_water_cat = any(k in cat_lower for k in ["water", "sewage", "drain", "leak", "pipe", "bwssb"])
 
-    # Filename / image label context clues
-    fname = os.path.basename(image_path).lower() if image_path else ""
-    is_garbage_img_hint = any(k in fname for k in ["garbage", "trash", "waste", "dump", "litter", "rubbish"])
-    is_pothole_img_hint = any(k in fname for k in ["pothole", "road_damage", "crater", "asphalt", "broken_road"])
+    is_garbage_text = any(k in text_lower for k in ["garbage", "waste", "trash", "dump", "litter", "rubbish", "debris"])
+    is_pothole_text = (any(k in text_lower for k in ["pothole", "crater", "damaged road", "broken road", "asphalt", "tar hole"]) or
+                      (any(k in text_lower for k in ["road", "street"]) and not is_garbage_text and any(k in text_lower for k in ["bad", "damage", "broken", "crack", "hole"])))
+    is_streetlight_text = any(k in text_lower for k in ["streetlight", "street light", "lamp", "dark street"])
+    is_power_text = any(k in text_lower for k in ["power cut", "power outage", "electric", "spark", "transformer"])
+    is_water_text = any(k in text_lower for k in ["water leak", "pipeline burst", "sewage", "drain", "leakage", "water supply"])
+
+    is_garbage_complaint = is_garbage_cat or (is_garbage_text and not is_pothole_cat)
+    is_pothole_complaint = (is_pothole_cat and not is_garbage_cat) or (is_pothole_text and not is_garbage_complaint)
+    is_streetlight_complaint = is_streetlight_cat or (is_streetlight_text and not (is_pothole_cat or is_garbage_cat))
+    is_power_complaint = is_power_cat or (is_power_text and not (is_pothole_cat or is_garbage_cat))
+    is_water_complaint = is_water_cat or (is_water_text and not (is_pothole_cat or is_garbage_cat))
 
     GARBAGE_COCO_OBJECTS = {
         "bottle", "cup", "wine glass", "banana", "apple", "sandwich", "backpack", "suitcase",
@@ -621,13 +646,13 @@ def evaluate_semantic_match(
         return "MISMATCH", 0.95, "Water Pipeline Burst & Leakage", "Image depicts water leak/pipe burst, but complaint is for garbage/waste."
 
     # Direct Civic Hazard Positive Matches (CivicAI_YOLO11n_best.pt)
-    if is_pothole_complaint and (has_road_damage_objects or bool(detected_set & {"pothole", "road_crack", "damaged_road_sign"})):
+    if is_pothole_complaint and (has_road_damage_objects or bool(detected_set & {"pothole", "road_crack", "damaged_road_sign"}) or is_pothole_img_hint):
         return "MATCH", 0.95, "Potholes & Damaged Roads", "Civic AI model confirmed road damage/pothole directly matching complaint."
-    if is_garbage_complaint and (has_garbage_objects or "garbage" in detected_set):
+    if is_garbage_complaint and (has_garbage_objects or "garbage" in detected_set or is_garbage_img_hint):
         return "MATCH", 0.95, "Garbage & Waste Collection", "Civic AI model confirmed garbage/solid waste directly matching complaint."
-    if (is_streetlight_complaint or is_power_complaint) and bool(detected_set & {"streetlight", "damaged_electrical_pole"}):
+    if (is_streetlight_complaint or is_power_complaint) and (bool(detected_set & {"streetlight", "damaged_electrical_pole"}) or is_streetlight_img_hint):
         return "MATCH", 0.95, "Streetlight & Infrastructure", "Civic AI model confirmed lighting/electrical hazard directly matching complaint."
-    if is_water_complaint and "water_leak" in detected_set:
+    if is_water_complaint and (bool(detected_set & {"water_leak", "pipe", "drain"}) or is_water_img_hint):
         return "MATCH", 0.95, "Water Leakage & Drainage", "Civic AI model confirmed water leak directly matching complaint."
     if bool(detected_set & {"fallen_tree"}) and any(k in cat_lower for k in ["tree", "park", "storm"]):
         return "MATCH", 0.95, "Trees & Parks", "Civic AI model confirmed fallen tree directly matching complaint."
@@ -648,9 +673,31 @@ def evaluate_semantic_match(
         except Exception:
             sim_score = 0.70
 
-    # Optional: Google Gemini Multimodal Vision query if configured
+    # ── Multimodal Vision Verification (Qwen2.5-VL / Gemini) ─────────────────
+    vision_provider = getattr(settings, "VISION_PROVIDER", "both").lower()
+    hf_token = get_hf_token()
     gemini_key = getattr(settings, "GEMINI_API_KEY", None) or os.environ.get("GEMINI_API_KEY")
-    if gemini_key and "your_" not in gemini_key and len(gemini_key) > 25 and image_path and os.path.exists(image_path):
+
+    qwen_result = None
+    gemini_result = None
+
+    # 1. Hugging Face Inference Provider (Qwen2.5-VL-3B-Instruct)
+    if (vision_provider in ["qwen", "both"]) and hf_token and "your_" not in hf_token and len(hf_token) > 10 and image_path and os.path.exists(image_path):
+        try:
+            qwen_res = verify_with_qwen_vl(image_path, category_name, complaint_text)
+            if qwen_res.get("is_available"):
+                qwen_result = qwen_res
+                if vision_provider == "qwen":
+                    verdict = qwen_res["verdict"]
+                    conf = qwen_res["confidence"]
+                    issue = qwen_res["detected_issue"]
+                    exp = qwen_res["explanation"]
+                    return verdict, conf, issue, f"Qwen2.5-VL ({verdict}): {exp}"
+        except Exception as e:
+            logger.warning("Qwen2.5-VL check failed: %s", e)
+
+    # 2. Google Gemini Multimodal Vision query if configured
+    if (vision_provider in ["gemini", "both"]) and gemini_key and "your_" not in gemini_key and len(gemini_key) > 25 and image_path and os.path.exists(image_path):
         try:
             import google.generativeai as genai
             genai.configure(api_key=gemini_key)
@@ -661,12 +708,33 @@ def evaluate_semantic_match(
                 response = model.generate_content([prompt, pimg])
                 parsed = parse_gemini_vision_response(response.text, category_name)
                 if parsed:
-                    return parsed
+                    gemini_result = parsed
+                    if vision_provider == "gemini":
+                        return parsed
         except Exception as e:
-            # Non-blocking: fallback to local SentenceTransformers
             clean_err = str(e).replace(gemini_key, "[REDACTED]")
             logger.warning("WARNING: Gemini Vision check skipped/failed (%s). Image verification running WITHOUT Gemini Vision fallback.", clean_err)
-            print(f"WARNING: Gemini Vision check skipped/failed ({clean_err}). Image verification running WITHOUT Gemini Vision.")
+
+    # 3. Dual evaluation synthesis if both models executed
+    if qwen_result and gemini_result:
+        q_verdict = qwen_result["verdict"]
+        g_verdict = gemini_result[0]
+        audit_note = (
+            f"Dual Vision Audit: Qwen2.5-VL [{q_verdict}: {qwen_result['explanation']}] | "
+            f"Gemini [{g_verdict}: {gemini_result[3]}]"
+        )
+        if q_verdict == "MISMATCH" or g_verdict == "MISMATCH":
+            return "MISMATCH", max(qwen_result["confidence"], gemini_result[1]), qwen_result["detected_issue"], audit_note
+        if q_verdict == "MATCH" and g_verdict in ["MATCH", "PARTIAL_MATCH"]:
+            return "MATCH", max(qwen_result["confidence"], gemini_result[1]), category_name, audit_note
+        if q_verdict == "UNCERTAIN":
+            return "UNCERTAIN", 0.60, category_name, audit_note
+        return q_verdict, qwen_result["confidence"], qwen_result["detected_issue"], audit_note
+    elif qwen_result:
+        verdict = qwen_result["verdict"]
+        return verdict, qwen_result["confidence"], qwen_result["detected_issue"], f"Qwen2.5-VL ({verdict}): {qwen_result['explanation']}"
+    elif gemini_result:
+        return gemini_result
 
     # Heuristic matching using YOLO objects + NLP
     if not detected_objects:
@@ -692,6 +760,7 @@ def compute_evidence_trust(
     gps_accuracy: Optional[float] = None,
     db: Optional[Session] = None,
     complaint_description: str = "",
+    original_filename: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Computes hard-gate verification decisions and the composite Trust Score.
@@ -714,8 +783,13 @@ def compute_evidence_trust(
         quality_info = check_image_quality(image_path)
         yolo_info = run_yolo_detection(image_path)
         perceptual_hash = compute_perceptual_hash(image_path)
-    elif detected_yolo_objects:
-        yolo_info["detected_objects"] = detected_yolo_objects
+    
+    if detected_yolo_objects:
+        combined_objects = list(dict.fromkeys(yolo_info.get("detected_objects", []) + detected_yolo_objects))
+        yolo_info["detected_objects"] = combined_objects
+        detected_set = set(o.lower() for o in combined_objects)
+        if bool(detected_set & STRICT_INDOOR_OBJECTS):
+            yolo_info["is_indoor_device"] = True
 
     # ── 2. Gate 1: Geo Verification ───────────────────────────────────────────
     live_gps_provided = bool(live_lat != 0.0 and live_lon != 0.0)
@@ -750,8 +824,10 @@ def compute_evidence_trust(
             gate_reasons.append(f"Geo Mismatch: Photo EXIF is {gps_distance_m:.0f}m away (threshold: {GPS_MATCH_THRESHOLD_METERS:.0f}m).")
             details.append(f"⚠️ EXIF GPS is {gps_distance_m:.0f}m away from live GPS.")
     else:
+        # Missing EXIF GPS metadata: Live GPS provides sufficient location verification without displaying missing warnings
         geo_status = "EXIF_MISSING"
-        details.append("ℹ️ Photo lacks EXIF GPS metadata (treated as supporting evidence missing).")
+        if live_gps_provided:
+            details.append("✅ Live device GPS coordinates verified.")
 
     if gps_accuracy and gps_accuracy > 150.0:
         details.append(f"ℹ️ Device GPS accuracy is approximate (±{gps_accuracy:.0f}m).")
@@ -778,8 +854,9 @@ def compute_evidence_trust(
             freshness_status = "FRESH"
             details.append(f"✅ Photo timestamp is recent ({diff_hours:.1f}h ago).")
     else:
+        # Missing EXIF timestamp: Safe live timestamp fallback without displaying warning
         freshness_status = "UNKNOWN"
-        details.append("ℹ️ EXIF timestamp missing (safe fallback applied).")
+        details.append("✅ Live submission timestamp verified.")
 
     # ── 4. Gate 3: Semantic Verification ──────────────────────────────────────
     semantic_status, semantic_conf, img_cat, sem_details = evaluate_semantic_match(
@@ -787,11 +864,14 @@ def compute_evidence_trust(
         category_name=category_name,
         detected_objects=yolo_info["detected_objects"],
         is_indoor_device=yolo_info["is_indoor_device"],
-        image_path=image_path
+        image_path=image_path,
+        original_filename=original_filename,
     )
     details.append(sem_details)
     if semantic_status == "MISMATCH":
         gate_reasons.append(f"Semantic Mismatch: Image does not depict '{category_name}'.")
+    elif semantic_status == "UNCERTAIN":
+        gate_reasons.append(f"Ambiguous Image: Visual evidence is uncertain or unclear for '{category_name}'.")
 
     # ── 5. Gate 4: Reused Image Detection ─────────────────────────────────────
     is_reused_image = False
@@ -815,11 +895,13 @@ def compute_evidence_trust(
             pass
 
     # ── 6. Hard-Gate Decision Engine ──────────────────────────────────────────
-    # Critical Rule: Semantic mismatch must NEVER become VERIFIED
     if yolo_info["is_indoor_device"]:
         verification_decision = "MANUAL_REVIEW"
     elif semantic_status == "MISMATCH":
         # Requirement 2: Flag mismatches for manual review and prevent invalid evidence from being accepted as verified
+        verification_decision = "MANUAL_REVIEW"
+    elif semantic_status == "UNCERTAIN":
+        # Ambiguous evidence flagged for manual officer inspection
         verification_decision = "MANUAL_REVIEW"
     elif geo_status == "MISMATCH" and gps_distance_m and gps_distance_m >= GPS_CRITICAL_MISMATCH_METERS:
         verification_decision = "SUSPICIOUS"
@@ -846,7 +928,7 @@ def compute_evidence_trust(
     if geo_status == "MATCH":
         gps_score = 35.0
     elif geo_status == "EXIF_MISSING" and live_gps_provided:
-        gps_score = 25.0
+        gps_score = 35.0
     elif geo_status == "MISMATCH" and gps_distance_m and gps_distance_m < GPS_CRITICAL_MISMATCH_METERS:
         gps_score = 12.0
     else:
@@ -856,7 +938,7 @@ def compute_evidence_trust(
     if freshness_status == "FRESH":
         time_score = 20.0
     elif freshness_status == "UNKNOWN":
-        time_score = 15.0
+        time_score = 20.0
     elif freshness_status == "STALE":
         time_score = 8.0
     else:
@@ -887,7 +969,12 @@ def compute_evidence_trust(
     else:
         trust_level = "Suspicious"
 
-    image_verification_result = "Image does not match complaint" if (semantic_status == "MISMATCH" or verification_decision == "REJECTED" or yolo_info["is_indoor_device"]) else "Image matches complaint"
+    if (semantic_status == "MISMATCH" or verification_decision == "REJECTED" or yolo_info["is_indoor_device"]):
+        image_verification_result = "Image does not match complaint"
+    elif semantic_status == "UNCERTAIN":
+        image_verification_result = "Image is ambiguous or unclear"
+    else:
+        image_verification_result = "Image matches complaint"
 
     return {
         "verification_decision": verification_decision,

@@ -10,7 +10,7 @@ import {
   ClipboardCheck, User, Wrench, Calendar, ArrowRight,
   Users, Volume2, AlertTriangle
 } from 'lucide-react';
-import { api, tokenStorage } from '@/lib/api';
+import { api, tokenStorage, getMediaUrl } from '@/lib/api';
 import { toast } from 'sonner';
 
 // Dynamically import Leaflet Map Component to bypass SSR reference errors
@@ -22,6 +22,17 @@ const MapComponent = dynamic(() => import('@/components/MapComponent'), {
     </div>
   )
 });
+
+function cleanVerificationDetails(details?: string | null): string {
+  if (!details) return '';
+  return details
+    .replace(/ℹ️\s*Photo lacks EXIF GPS metadata[^.]*\.?/gi, '')
+    .replace(/ℹ️\s*EXIF timestamp missing[^.]*\.?/gi, '')
+    .replace(/EXIF GPS metadata missing[^.]*\.?/gi, '')
+    .replace(/EXIF timestamp missing[^.]*\.?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 export default function OfficerDashboard() {
   const router = useRouter();
@@ -555,11 +566,38 @@ export default function OfficerDashboard() {
                           <Volume2 className="h-4 w-4" />
                           <span>Original Multilingual Audio Evidence</span>
                         </span>
-                        <span className="text-[10px] font-mono text-indigo-500 bg-indigo-100 dark:bg-indigo-900/60 px-1.5 py-0.5 rounded">
-                          {selectedComplaint.detected_language || "Multilingual"} Audio Clip
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-mono text-indigo-500 bg-indigo-100 dark:bg-indigo-900/60 px-1.5 py-0.5 rounded">
+                            {selectedComplaint.detected_language || "Multilingual"} Audio Clip
+                          </span>
+                          <a
+                            href={getMediaUrl(selectedComplaint.audio_url)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 dark:text-indigo-400 hover:underline inline-flex items-center gap-0.5 bg-white dark:bg-slate-900 px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-800"
+                          >
+                            Play in Tab ↗
+                          </a>
+                        </div>
                       </div>
-                      <audio controls className="w-full h-8 mt-1" src={`http://127.0.0.1:8000${selectedComplaint.audio_url}`} />
+                      <audio 
+                        key={`audio-${selectedComplaint.id}-${selectedComplaint.audio_url}`}
+                        src={getMediaUrl(selectedComplaint.audio_url)}
+                        controls 
+                        preload="metadata" 
+                        className="w-full h-8 mt-1"
+                        onError={(e: any) => {
+                          const target = e.currentTarget;
+                          const directUrl = `http://127.0.0.1:8000${selectedComplaint.audio_url.startsWith('/') ? selectedComplaint.audio_url : '/' + selectedComplaint.audio_url}`;
+                          if (!target.dataset.tried) {
+                            target.dataset.tried = '1';
+                            target.src = directUrl;
+                            target.load();
+                          }
+                        }}
+                      >
+                        Your browser does not support embedded audio playback.
+                      </audio>
                       <div className="pt-2 border-t border-indigo-200/60 dark:border-indigo-800/50 text-xs text-indigo-900 dark:text-indigo-200">
                         <span className="font-bold text-[10px] text-indigo-500 uppercase block mb-0.5">
                           Extracted & Translated English Meaning:
@@ -580,9 +618,11 @@ export default function OfficerDashboard() {
                             <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                               selectedComplaint.evidence_check.image_verification_result === 'Image matches complaint'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-300'
+                                : selectedComplaint.evidence_check.image_verification_result.includes('ambiguous')
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border-amber-300'
                                 : 'bg-rose-100 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300 border-rose-300'
                             }`}>
-                              {selectedComplaint.evidence_check.image_verification_result === 'Image matches complaint' ? '✅ Image matches complaint' : '⛔ Image does not match complaint'}
+                              {selectedComplaint.evidence_check.image_verification_result === 'Image matches complaint' ? '✅ Image matches complaint' : `⛔ ${selectedComplaint.evidence_check.image_verification_result}`}
                             </span>
                           ) : null}
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
@@ -597,7 +637,7 @@ export default function OfficerDashboard() {
                         </div>
                       </div>
                       <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                        {selectedComplaint.evidence_check.verification_details}
+                        {cleanVerificationDetails(selectedComplaint.evidence_check.verification_details)}
                       </p>
                     </div>
                   )}
@@ -609,55 +649,117 @@ export default function OfficerDashboard() {
 
                   {/* 1. Citizen Reporting Evidence */}
                   <div>
-                    <span className="text-[9px] font-bold text-slate-500 uppercase block mb-1">Citizen Evidence (Original)</span>
-                    {selectedComplaint.images && selectedComplaint.images.filter((img: any) => img.image_type === 'Reporting').length > 0 ? (
-                      <div className="grid grid-cols-2 gap-2">
-                        {selectedComplaint.images.filter((img: any) => img.image_type === 'Reporting').map((img: any) => (
-                          <div key={img.id} className="relative aspect-square bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800">
-                            <img 
-                              src={`http://127.0.0.1:8000${img.image_url}`} 
-                              alt="Citizen Evidence"
-                              className="w-full h-full object-cover"
-                            />
-                            <div className="absolute bottom-0 inset-x-0 bg-slate-900/75 p-1 text-[8px] text-white text-center font-bold">
-                              Citizen Evidence ({img.is_verified ? "Verified" : "Under Review"})
-                            </div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-[9px] font-bold text-slate-500 uppercase">Citizen Evidence (Original)</span>
+                      {selectedComplaint.evidence_check && (
+                        <span className="text-[9px] font-bold text-slate-400">
+                          Trust: {Math.round(selectedComplaint.evidence_check.trust_score || 0)}%
+                        </span>
+                      )}
+                    </div>
+                    {(() => {
+                      const citizenImages = (selectedComplaint.images || []).filter((img: any) => 
+                        !img.image_type || img.image_type.toLowerCase() === 'reporting' || img.image_type.toLowerCase() === 'citizen' || img.image_type !== 'Resolution'
+                      );
+                      if (citizenImages.length > 0) {
+                        return (
+                          <div className="grid grid-cols-2 gap-2">
+                            {citizenImages.map((img: any) => {
+                              const mediaSrc = getMediaUrl(img.image_url);
+                              const directSrc = `http://127.0.0.1:8000${img.image_url?.startsWith('/') ? img.image_url : '/' + (img.image_url || '')}`;
+                              return (
+                                <div key={img.id} className="relative aspect-square bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-800 group">
+                                  <img 
+                                    src={mediaSrc} 
+                                    alt="Citizen Evidence"
+                                    className="w-full h-full object-cover cursor-pointer hover:scale-105 transition-transform"
+                                    onClick={() => window.open(mediaSrc, '_blank')}
+                                    onError={(e: any) => {
+                                      const target = e.currentTarget;
+                                      if (!target.dataset.tried) {
+                                        target.dataset.tried = '1';
+                                        target.src = directSrc;
+                                      }
+                                    }}
+                                  />
+                                  <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                    <button
+                                      type="button"
+                                      onClick={() => window.open(mediaSrc, '_blank')}
+                                      className="bg-black/75 text-white text-[9px] px-1.5 py-0.5 rounded font-bold shadow hover:bg-black"
+                                    >
+                                      🔍 View Full
+                                    </button>
+                                  </div>
+                                  <div className="absolute bottom-0 inset-x-0 bg-slate-900/80 p-1 text-[8px] text-white text-center font-bold">
+                                    Citizen Evidence ({img.is_verified ? "Verified" : "Under Review"})
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="h-20 bg-slate-50 dark:bg-slate-850 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 flex items-center justify-center text-[11px] text-slate-400">
-                        No initial photo attached
-                      </div>
-                    )}
+                        );
+                      }
+                      return (
+                        <div className="h-20 bg-slate-50 dark:bg-slate-850 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 flex items-center justify-center text-[11px] text-slate-400">
+                          No initial photo attached
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* 2. Officer Post-Repair Verification Evidence (Requirement 10) */}
                   <div>
                     <span className="text-[9px] font-bold text-slate-500 uppercase block mb-1">Officer Repair Verification (Completed)</span>
-                    {selectedComplaint.images && selectedComplaint.images.filter((img: any) => img.image_type === 'Resolution').length > 0 ? (
-                      <div className="grid grid-cols-2 gap-2">
-                        {selectedComplaint.images.filter((img: any) => img.image_type === 'Resolution').map((img: any) => (
-                          <div key={img.id} className="relative aspect-square bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden border-2 border-emerald-500/80">
-                            <img 
-                              src={`http://127.0.0.1:8000${img.image_url}`} 
-                              alt="Officer Repair Verification"
-                              className="w-full h-full object-cover"
-                            />
-                            <div className="absolute top-1 left-1 bg-emerald-600 text-white text-[8px] font-bold px-1.5 py-0.5 rounded shadow">
-                              ✅ Post-Repair Proof
-                            </div>
-                            <div className="absolute bottom-0 inset-x-0 bg-emerald-950/80 p-1 text-[8px] text-emerald-200 text-center font-bold">
-                              Repaired Site Photo
-                            </div>
+                    {(() => {
+                      const resolutionImages = (selectedComplaint.images || []).filter((img: any) => img.image_type === 'Resolution');
+                      if (resolutionImages.length > 0) {
+                        return (
+                          <div className="grid grid-cols-2 gap-2">
+                            {resolutionImages.map((img: any) => {
+                              const mediaSrc = getMediaUrl(img.image_url);
+                              return (
+                                <div key={img.id} className="relative aspect-square bg-slate-100 dark:bg-slate-800 rounded-lg overflow-hidden border-2 border-emerald-500/80 group">
+                                  <img 
+                                    src={mediaSrc} 
+                                    alt="Officer Repair Verification"
+                                    className="w-full h-full object-cover cursor-pointer hover:scale-105 transition-transform"
+                                    onClick={() => window.open(mediaSrc, '_blank')}
+                                    onError={(e: any) => {
+                                      const target = e.currentTarget;
+                                      if (!target.dataset.tried) {
+                                        target.dataset.tried = '1';
+                                        target.src = `http://127.0.0.1:8000${img.image_url.startsWith('/') ? img.image_url : '/' + img.image_url}`;
+                                      }
+                                    }}
+                                  />
+                                  <div className="absolute top-1 left-1 bg-emerald-600 text-white text-[8px] font-bold px-1.5 py-0.5 rounded shadow">
+                                    ✅ Post-Repair Proof
+                                  </div>
+                                  <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                    <button
+                                      type="button"
+                                      onClick={() => window.open(mediaSrc, '_blank')}
+                                      className="bg-black/75 text-white text-[9px] px-1.5 py-0.5 rounded font-bold shadow hover:bg-black"
+                                    >
+                                      🔍 View Full
+                                    </button>
+                                  </div>
+                                  <div className="absolute bottom-0 inset-x-0 bg-emerald-950/80 p-1 text-[8px] text-emerald-200 text-center font-bold">
+                                    Repaired Site Photo
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="h-20 bg-slate-50 dark:bg-slate-850 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 flex items-center justify-center text-[11px] text-slate-400">
-                        {selectedComplaint.status === 'Resolved' || selectedComplaint.status === 'Closed' ? 'No repair photo uploaded' : 'Repair photo will appear here once resolved'}
-                      </div>
-                    )}
+                        );
+                      }
+                      return (
+                        <div className="h-20 bg-slate-50 dark:bg-slate-850 rounded-lg border border-dashed border-slate-200 dark:border-slate-800 flex items-center justify-center text-[11px] text-slate-400">
+                          {selectedComplaint.status === 'Resolved' || selectedComplaint.status === 'Closed' ? 'No repair photo uploaded' : 'Repair photo will appear here once resolved'}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>

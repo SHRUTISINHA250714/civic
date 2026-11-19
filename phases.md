@@ -297,13 +297,14 @@ flowchart TD
 * Ingests citizen and officer uploaded photos and runs real-time object detection using the custom-trained municipal model `CivicAI_YOLO11n_best.pt`.
 * Identifies 9 specialized civic hazard classes: `pothole`, `garbage`, `fallen_tree`, `streetlight`, `water_leak`, `road_crack`, `damaged_road_sign`, `graffiti`, `damaged_electrical_pole`.
 * Extracts structured detection payloads including categorized object classes, bounding boxes (`[x1, y1, x2, y2]`), and per-class confidence scores.
-* Provides direct semantic hazard matching connecting municipal categories directly to model outputs without brittle keyword heuristics.
+* **Multimodal Vision-Language Models (VLM)**: Integrates **Hugging Face Qwen2.5-VL-3B-Instruct** (`Qwen/Qwen2.5-VL-3B-Instruct`) via Hugging Face Inference Providers alongside **Google Gemini Multimodal Vision**. Provides deep zero-shot visual reasoning on civic infrastructure conditions, validating photographic evidence against citizen complaint descriptions.
+* **Dual Vision Arbitration (`VISION_PROVIDER="both"`)**: Both models can run simultaneously in production with automated agreement synthesis, or individually via `.env` toggle (`both`, `qwen`, `gemini`), with robust local fallback to `CivicAI_YOLO11n_best.pt` + SentenceTransformers if cloud APIs encounter rate limits (429) or credit exhaustion (402).
 * Executes automated **OpenCV image quality diagnostics**:
   1. **Blurriness**: Evaluates Laplacian variance ($\text{var} < 25.0 \implies \text{BLURRY}$).
   2. **Exposure / Contrast**: Flags underexposed ($< 25$) or overexposed ($> 245$) whiteout images.
   3. **Resolution**: Enforces minimum dimensional sanity ($100 \times 100\text{ px}$).
 * Uses PIL and `piexif` to extract embedded GPS coordinates and capture timestamps across standard EXIF and modern IFD sub-tables.
-* **Key Files**: `backend/app/services/evidence.py`, `backend/app/services/ai.py`, `CivicAI_YOLO11n_best.pt`.
+* **Key Files**: `backend/app/services/qwen_vision.py`, `backend/app/services/evidence.py`, `backend/app/services/ai.py`, `CivicAI_YOLO11n_best.pt`.
 
 ---
 
@@ -326,11 +327,12 @@ flowchart TD
         ServerTime -->|Future > 10m| Future["FUTURE ANOMALY\n(MANUAL_REVIEW)"]
     end
 
-    subgraph Gate3 ["GATE 3: TWO-SIDED IMAGE-TEXT VALIDATION"]
-        NLPDesc["Complaint / Resolution Text & Category"] <--> YOLOFeat["YOLO11 Hazards & Visual Features"]
+    subgraph Gate3 ["GATE 3: TWO-SIDED VLM & IMAGE-TEXT VALIDATION"]
+        NLPDesc["Complaint / Resolution Text & Category"] <--> VisionFeat["Qwen2.5-VL / Gemini / YOLO11 Features"]
         NLPDesc -->|Visuals Match Description| SemMatch["MATCH (+45 pts)"]
-        NLPDesc -->|Invalid / Unrelated Evidence| SemReview["MISMATCH\n(MANUAL_REVIEW, is_verified=False)"]
-        NLPDesc -->|Blatant Category Conflict\ne.g. Streetlight vs Garbage| SemMismatch["HARD MISMATCH\n(REJECTED)"]
+        NLPDesc -->|Ambiguous or Blurry Photo| SemUncertain["UNCERTAIN\n(Prompt for Clearer Photo or Manual Review)"]
+        NLPDesc -->|Invalid / Unrelated Evidence| SemReview["MISMATCH\n(Submission Blocked / 400 Bad Request)"]
+        NLPDesc -->|Indoor Screen / Monitor| SemIndoor["INDOOR MISMATCH\n(REJECTED)"]
     end
 
     subgraph Gate4 ["GATE 4: REUSED IMAGE & DECOUPLED FRAUD GUARD"]
@@ -357,16 +359,18 @@ flowchart TD
 * Enforces server-side authority with **4 Hard Verification Gates** to prevent spoofed, fraudulent, or recycled submissions:
   1. **Gate 1 (Geospatial Cross-Validation)**: Calculates Haversine distance between reported live device GPS and photo EXIF coordinates. Distance $\le 500\text{m}$ confirms `MATCH`. Distance $\ge 5000\text{m}$ triggers `SUSPICIOUS`. Missing EXIF gracefully falls back to `EXIF_MISSING`.
   2. **Gate 2 (Timestamp Freshness)**: Ensures photo was taken within 72 hours (`FRESH`). Photos $> 72\text{h}$ are flagged `STALE`, and future timestamps ($> 10\text{m}$) are flagged `FUTURE` $\to$ `MANUAL_REVIEW`.
-  3. **Gate 3 (Two-Sided Image–Text Validation)**: Cross-evaluates images against text and category on both citizen submission and officer resolution (`verify_resolution_evidence`). Uses `CivicAI_YOLO11n_best.pt` detections and SentenceTransformers `all-MiniLM-L6-v2`. Mismatches flag for manual review (`MANUAL_REVIEW`, `is_verified = False`), strictly preventing invalid evidence from ever being accepted as verified. Blatant cross-category conflicts (e.g. streetlight complaint with garbage photo) route to `REJECTED`.
+  3. **Gate 3 (Multimodal Vision & Two-Sided Image–Text Validation)**: Pre-submission verification endpoint (`POST /api/v1/complaints/verify-evidence`) and core complaint submission cross-evaluate images against description using Qwen2.5-VL, Gemini Vision, and `CivicAI_YOLO11n_best.pt`:
+     - **`MATCH`**: Image visibly confirms the municipal hazard. Continues normal submission.
+     - **`MISMATCH`**: Image depicts an unrelated scene, garbage when pothole was reported, or indoor electronics/screens. Blocks submission (`HTTP 400 Bad Request`), preventing invalid evidence from entering the database.
+     - **`UNCERTAIN`**: Image is ambiguous, distant, or blurry. Prompts citizen to upload a clearer photo or explicitly flag for manual officer review (`MANUAL_REVIEW`).
   4. **Gate 4 (Reused Image Detection & Decoupled Fraud Guard)**: Computes a 64-bit difference perceptual hash (`dHash`). Bitwise Hamming distance $\le 4$ flags duplicate or re-submitted images across complaints, setting `is_reused_image = True` $\to$ `MANUAL_REVIEW`. Reused images alone no longer mark complaints as `SUSPICIOUS`; `SUSPICIOUS` is decoupled and strictly reserved for severe GPS anomalies ($> 5\text{km}$).
-* **Explicit User-Facing Image Verification Result**: Computes a standardized `image_verification_result` string exposed across Citizen and Officer dashboards:
-  - `"Image matches complaint"` for verified semantic correspondence (`MATCH`).
-  - `"Image does not match complaint"` for cross-category discrepancies (`MISMATCH`).
-  - `"Image partially matches complaint"` for borderline or unconfirmed visual cues (`PARTIAL`).
+* **Officer Dashboard Audio & Proof Streaming**:
+  - `GET /api/v1/complaints/media-stream/{filename:path}` provides HTTP 206 Partial Content range streaming for instant audio playback, seeking, and scrubbing across all browsers.
+  - Aggregates citizen proof photos and audio recordings across parent complaints and linked duplicate reports so field officers see complete evidence submitted by all reporting citizens.
 * **Decision States**: `VERIFIED`, `PARTIALLY_VERIFIED`, `MANUAL_REVIEW`, `SUSPICIOUS`, `REJECTED`.
 * **Composite Trust Score (0–100%)**: Weighted composition: GPS ($35\%$), Timestamp ($20\%$), Semantic Vision ($45\%$). Clamped to $\le 24\%$ if `REJECTED` and $\le 35\%$ if `SUSPICIOUS`.
 * **Audit API Endpoint**: `GET /api/v1/complaints/{id}/evidence` returns complete gate telemetry and explainable audit logs.
-* **Key Files**: `backend/app/services/evidence.py`, `backend/test_civic_ai_yolo11_validation.py`, `backend/test_evidence_gates.py`, `backend/test_civic_fixes_verification.py`.
+* **Key Files**: `backend/app/services/qwen_vision.py`, `backend/app/services/evidence.py`, `backend/app/routers/complaints.py`, `backend/test_all_enhancements.py`, `backend/test_complaint_evidence_flow.py`.
 
 ---
 

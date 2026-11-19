@@ -35,17 +35,25 @@ class Settings(BaseSettings):
         "http://127.0.0.1:3000",
     ]
     
-    # Image uploads settings
-    UPLOAD_DIR: str = "static/uploads"
+    # Image uploads settings (resolved to absolute path regardless of launch CWD)
+    ROOT_PROJECT_DIR: str = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    UPLOAD_DIR: str = os.path.join(ROOT_PROJECT_DIR, "static", "uploads")
     
     # AI models settings
     SENTENCE_TRANSFORMER_MODEL: str = "all-MiniLM-L6-v2"
     YOLO_MODEL: str = "CivicAI_YOLO11n_best.pt"  # Specialized civic hazard detection
     GEMINI_API_KEY: Optional[str] = None
     
+    # Hugging Face Vision Provider settings (Qwen2.5-VL-3B-Instruct)
+    HUGGINGFACE_API_KEY: Optional[str] = None
+    HF_TOKEN: Optional[str] = None
+    HUGGINGFACE_VISION_MODEL: str = "Qwen/Qwen2.5-VL-3B-Instruct"
+    VISION_PROVIDER: str = "both"  # "both" (compare both), "qwen", "gemini"
+    
     class Config:
         case_sensitive = True
         env_file = ".env"
+        extra = "allow"
 
 settings = Settings()
 

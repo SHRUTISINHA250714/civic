@@ -15,7 +15,8 @@
 9. [Test Track 7: Interactive Swagger REST API Testing](#9-test-track-7-interactive-swagger-rest-api-testing)
 10. [Test Track 8: Automated Hard-Gate Evidence Verification Suite](#10-test-track-8-automated-hard-gate-evidence-verification-suite)
 11. [Test Track 9: CivicAI YOLO11n & Multi-Factor Verification Suite](#11-test-track-9-civicai-yolo11n--multi-factor-verification-suite)
-12. [Edge Cases & Security Validation](#12-edge-cases--security-validation)
+12. [Test Track 10: AI Vision Evidence Verification & Officer Media Streaming](#12-test-track-10-ai-vision-evidence-verification--officer-media-streaming)
+13. [Edge Cases & Security Validation](#13-edge-cases--security-validation)
 
 ---
 
@@ -381,7 +382,59 @@ SUMMARY: 5/5 Requirements Validated Successfully!
 
 ---
 
-## 12. Edge Cases & Security Validation
+## 12. Test Track 10: AI Vision Evidence Verification & Officer Media Streaming
+
+### Overview & Objectives
+Validates AI-powered multimodal image–text complaint verification using Hugging Face Qwen2.5-VL-3B-Instruct and Google Gemini Vision, plus officer dashboard audio range streaming.
+
+### Automated Test Execution
+Run both dedicated test suites from your virtual environment:
+
+```powershell
+# 1. Comprehensive verification & officer dashboard enhancements suite
+python backend/test_all_enhancements.py
+
+# 2. Evidence matching flow suite (matching pairs, mismatches, and pre-check API)
+python backend/test_complaint_evidence_flow.py
+```
+
+### Manual Test Scenarios
+
+#### Scenario 10.1: Matching Evidence Submission (Positive Path)
+1. Log in as Citizen (`citizen@gmail.com` / `citizenpassword`).
+2. Enter description: *"Large dangerous road crater and pothole near Indiranagar 100ft road"*.
+3. Upload a photo of a road pothole or crater.
+4. **Observe Pre-Validation**: The UI displays a green banner: `AI Vision Match Confirmed: Photo matches 'Potholes & Damaged Roads'`.
+5. Click **Submit Grievance** ➔ Complaint is accepted with status `201 Created` and `is_valid: true`.
+
+#### Scenario 10.2: Mismatched Evidence Submission (Blocked Path)
+1. In the complaint form, enter description: *"Severe pothole on main road damaging car wheels"*.
+2. Upload a photo depicting solid waste/garbage heaps or an indoor room.
+3. **Observe Pre-Validation**:
+   - The UI displays a red warning banner: `⛔ Evidence Mismatch — Submission Blocked`.
+   - The primary submission button is disabled.
+4. Attempting direct API submission (`POST /api/v1/complaints`) returns `HTTP 400 Bad Request` with:
+   `"detail": "Evidence verification failed: Uploaded image does not match the complaint description..."`
+5. The invalid complaint is **strictly barred from database persistence**.
+
+#### Scenario 10.3: Ambiguous or Blurry Photo (Uncertain Path)
+1. Upload a blurry, dark, or ambiguous photograph.
+2. The UI displays an amber warning banner: `⚠️ Ambiguous or Unclear Evidence Photo`.
+3. The citizen is provided two explicit actions:
+   - **📸 Upload Clearer Photo**: Resets the photo file and re-triggers validation.
+   - **🛡️ Flag for Manual Review & Submit**: Submits grievance with `verification_decision: MANUAL_REVIEW` for on-site officer inspection.
+
+#### Scenario 10.4: Officer Dashboard Audio Partial Content Streaming
+1. Sign in as BBMP Officer (`officer.bbmp@civicai.gov.in` / `officerpassword`).
+2. Click on a complaint submitted with voice evidence (e.g., Complaint #1 or #133).
+3. **Observe Audio Player**:
+   - Embedded HTML5 `<audio>` player loads immediately with `Accept-Ranges: bytes`.
+   - Browser scrub bar permits fast-forward and rewind without buffering stalls (HTTP 206 Partial Content).
+   - Click **"Play in Tab ↗"** to verify direct stream playback in a standalone tab.
+
+---
+
+## 13. Edge Cases & Security Validation
 
 | Security / Integrity Check | Test Action | Expected Safe Result |
 |---|---|---|
@@ -392,9 +445,10 @@ SUMMARY: 5/5 Requirements Validated Successfully!
 | **Borderline Duplicate** | Submit complaint with composite duplicate score $0.60 \le \text{Score} < 0.85$ | ℹ️ Routes to `INCONCLUSIVE_REVIEW` as independent ticket for officer review |
 | **Tampered / Recycled Image** | Submit a recycled photo from an older complaint without GPS spoofing | ℹ️ Gate 4 flags `is_reused_image = True` $\to$ Decision: `MANUAL_REVIEW` (decoupled from fraud) |
 | **Severe GPS Spoofing** | Submit live device GPS $>5000\text{m}$ away from photo EXIF coordinates | 🚨 Gate 1 flags severe distance $\to$ Decision: `SUSPICIOUS` |
-| **Citizen Semantic Mismatch** | Submit a complaint for "pothole" with a photo of a dog or office computer | ⚠️ Gate 3 fails $\to$ Decision: `MANUAL_REVIEW` / `REJECTED`, strictly barred from `VERIFIED`, `is_verified = False` |
+| **Citizen Semantic Mismatch** | Submit a complaint for "pothole" with a photo of garbage or indoor screen | ⛔ Pre-check blocks submission; backend returns `HTTP 400 Bad Request`, strictly barred from `VERIFIED` |
 | **Officer Proof Mismatch** | Field officer submits an invalid or unrelated resolution proof photo | ⚠️ `verify_resolution_evidence` fails $\to$ Decision: `MANUAL_REVIEW`, `is_verified = False` recorded in audit trail |
-| **Blurry / Dark Image** | Upload an unreadable, pitch-dark, or blurry photo | ℹ️ OpenCV triggers `MANUAL_REVIEW` requiring officer physical inspection |
+| **Blurry / Dark Image** | Upload an unreadable, pitch-dark, or blurry photo | ℹ️ Returns `UNCERTAIN` $\to$ citizen can upload clearer photo or flag for manual review |
+| **Audio Range Scrubbing** | Send HTTP `Range: bytes=0-100` to `/media-stream/{filename}` | ✅ Returns `HTTP 206 Partial Content` with `Content-Range: bytes 0-100/...` |
 | **SLA Deadline Breach** | Wait for SLA duration to exceed policy limit | ⚠️ System automatically marks ticket `SLA Status: Breached` and flags `is_escalated = True` |
 
 ---
@@ -403,6 +457,7 @@ SUMMARY: 5/5 Requirements Validated Successfully!
 
 - [ ] Citizen can log in and submit complaints in Kannada and English.
 - [ ] AI automatically categorizes issue and routes to the correct Karnataka agency (**BBMP, BESCOM, BWSSB, BSWML**).
+- [ ] Hugging Face Qwen2.5-VL / Gemini Vision validates photo matches complaint text (`MATCH`, `MISMATCH`, `UNCERTAIN`).
 - [ ] CivicAI YOLO11n detects 9 municipal hazard classes with direct category matching.
 - [ ] OpenCV verifies image quality (Laplacian blur variance, luminance, resolution).
 - [ ] Multimodal Hard Gates evaluate EXIF GPS proximity, timestamp recency, semantic matching, and perceptual dHash reuse.
@@ -411,9 +466,12 @@ SUMMARY: 5/5 Requirements Validated Successfully!
 - [ ] Duplicate conflicts route to `MANUAL_REVIEW_CONFLICT` without auto-merging or false fraud flags.
 - [ ] Reused image alone routes to `MANUAL_REVIEW`, reserving `SUSPICIOUS` for severe GPS spoofing ($> 5\text{km}$).
 - [ ] Field officers can inspect evidence audit diagnostics, accept, progress, and submit photo resolution proof.
+- [ ] Officer Dashboard streams audio voice recordings via HTTP 206 partial content.
 - [ ] Citizen verification allows both 1-click approval (5-star rating) and reopen feedback loops.
 - [ ] Admin dashboard displays GIS hotspot clustering and SLA compliance dials.
 - [ ] Phase 16 ML early warning calculates SLA breach probability and 14-day grievance forecasts.
+- [ ] AI-Powered Image-Text Verification suite (`python backend/test_all_enhancements.py`) executes 6/6 tests cleanly.
+- [ ] Evidence Matching Flow suite (`python backend/test_complaint_evidence_flow.py`) executes 6/6 tests cleanly.
 - [ ] CivicAI YOLO11n & Multi-Factor suite (`python backend/test_civic_ai_yolo11_validation.py`) executes 5/5 tests cleanly.
 - [ ] Hard-Gate Evidence test suite (`python -m backend.test_evidence_gates`) executes 11/11 tests cleanly.
 - [ ] 11-Fix Comprehensive Verification suite (`python backend/test_civic_fixes_verification.py`) executes 11/11 tests cleanly.

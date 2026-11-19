@@ -40,6 +40,18 @@ The platform is wired to four core municipal and utility agencies:
 
 ## 🔄 Recent Updates & Changelog
 
+### October 2026 — AI-Powered Vision Verification & Officer Audio/Proof Streaming
+1. **Hugging Face Qwen2.5-VL-3B-Instruct Integration**: Integrated multimodal complaint verification using Hugging Face Inference Provider router (`Qwen/Qwen2.5-VL-3B-Instruct`), supporting base64 encoding, structured prompt generation, and strict JSON verification outputs.
+2. **Dual-Model Vision Architecture (`VISION_PROVIDER="both"`)**: Kept both Hugging Face Qwen2.5-VL and Google Gemini Multimodal Vision integrated simultaneously with seamless fallback to `CivicAI_YOLO11n_best.pt` + SentenceTransformers + OpenCV diagnostics. Toggle between `both`, `qwen`, and `gemini` via `.env`.
+3. **Structured Verification Output Contract**: Returns `MATCH`, `MISMATCH`, or `UNCERTAIN` alongside detected municipal defect, confidence score, and clear explanations.
+4. **Pre-Submission Validation & Decision Flow**:
+   - `MATCH`: Normal submission continues.
+   - `MISMATCH`: Blocks submission (HTTP 400) and displays clear explanation of mismatch.
+   - `UNCERTAIN`: Warns user about ambiguous/blurry evidence, offering options to upload a clearer photo or flag for manual review.
+5. **Officer Dashboard Audio Streaming with HTTP 206 Partial Content**: Added standard HTTP `Range` request handling to `/api/v1/complaints/media-stream/{filename}`, allowing seamless seeking and playback of `.webm` and `.wav` voice notes across all browsers.
+6. **Dynamic React Audio Keying & Proof Gallery**: Implemented dynamic key re-mounting on the officer audio player, direct tab play links, and verification status badges on citizen proof photos.
+7. **Automated Verification Test Suite**: Added `backend/test_all_enhancements.py` and `backend/test_complaint_evidence_flow.py` covering matching pairs, mismatches, blurry images, indoor screens, and audio range streaming.
+
 ### October 2026 — CivicAI YOLO11n Integration & Multi-Factor Verification
 1. **Custom Civic YOLO11 Model (`CivicAI_YOLO11n_best.pt`)**: Upgraded from generic COCO to dedicated civic hazard model identifying 9 municipal classes (`pothole`, `garbage`, `fallen_tree`, `streetlight`, `water_leak`, `road_crack`, `damaged_road_sign`, `graffiti`, `damaged_electrical_pole`).
 2. **Two-Sided Image–Text Validation**: Validates image content against complaint description on both citizen submission and officer resolution (`verify_resolution_evidence`), flagging mismatches as `MANUAL_REVIEW` and setting `is_verified = False` (never accepting invalid evidence as verified).
@@ -137,6 +149,14 @@ All default test accounts are seeded via `python -m backend.app.seed`:
 * **Interactive Manual Testing Guide**: Full 8-track walkthrough in [TESTING_GUIDE.md](file:///c:/Users/Lenovo/Desktop/CIVIC/TESTING_GUIDE.md).
 * **Complete System Documentation & Architecture**: [PROJECT_DOCUMENTATION.md](file:///c:/Users/Lenovo/Desktop/CIVIC/PROJECT_DOCUMENTATION.md).
 * **17-Phase Implementation Blueprint**: [phases.md](file:///c:/Users/Lenovo/Desktop/CIVIC/phases.md).
+* **AI-Powered Image-Text Verification & Enhancements Suite (All Tests)**:
+  ```powershell
+  python backend/test_all_enhancements.py
+  ```
+* **Complaint Evidence Matching Flow Test Suite**:
+  ```powershell
+  python backend/test_complaint_evidence_flow.py
+  ```
 * **CivicAI YOLO11n & Multi-Factor Verification Suite (5 Scenarios)**:
   ```powershell
   python backend/test_civic_ai_yolo11_validation.py

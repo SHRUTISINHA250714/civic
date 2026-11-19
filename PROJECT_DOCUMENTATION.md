@@ -121,7 +121,8 @@ The platform empowers citizens to report civic grievances using **multilingual n
 | **Authentication & Security** | **JWT (JSON Web Tokens) + Bcrypt** | Role-Based Access Control (`Citizen`, `Officer`, `Admin`) with encrypted password hashing. |
 | **Natural Language Processing** | **PyTorch + HuggingFace SentenceTransformers (`all-MiniLM-L6-v2`)** | 384-dimensional dense semantic text embeddings for classification and duplicate search. |
 | **Multilingual Engine** | **2-Tier Translation Pipeline (Google Translate + Kanglish Guard + Longest-Match Local Dictionary)** | High-precision language detection, Kanglish/Hinglish bypass prevention, and multi-word phrase fallback normalizer. |
-| **Computer Vision** | **Ultralytics YOLO11 (`CivicAI_YOLO11n_best.pt`) + OpenCV + Pillow** | Custom municipal hazard detection (potholes, garbage, fallen trees, streetlights, water leaks, road cracks, signs, graffiti, poles) + Laplacian variance blur & exposure diagnostics. |
+| **Computer Vision & Hazard Detection** | **Ultralytics YOLO11 (`CivicAI_YOLO11n_best.pt`) + OpenCV + Pillow** | Custom municipal hazard detection (potholes, garbage, fallen trees, streetlights, water leaks, road cracks, signs, graffiti, poles) + Laplacian variance blur & exposure diagnostics. |
+| **Multimodal Vision Verification (VLM)** | **Hugging Face Qwen2.5-VL (`Qwen/Qwen2.5-VL-3B-Instruct`) & Google Gemini Vision** | Advanced vision-language models for image-text complaint verification, structured output (`MATCH`/`MISMATCH`/`UNCERTAIN`), and pre-submission validation. Configurable via `VISION_PROVIDER="both"`. |
 | **Machine Learning Engine** | **Scikit-Learn (RandomForest) + Joblib + NumPy + Pandas** | Predictive intelligence, SLA breach classification (84.4% acc, 0.922 AUC), duration regression, and spatial forecasting. |
 | **Server & Deployment** | **Uvicorn ASGI Server + Node.js Engine** | Production-grade server environment with asynchronous request handling. |
 
@@ -479,6 +480,8 @@ Final Ticket Resolution:
 
 ### Complaints Engine (`/api/v1/complaints`)
 * `POST /api/v1/complaints` — Submit multimodal complaint (Form text, audio URL, image upload, live coordinates, GPS accuracy radius). Executes image upload and evidence verification *before* duplicate evaluation to reject mismatched evidence from duplicate linking.
+* `POST /api/v1/complaints/verify-evidence` — Pre-submission AI multimodal verification (Description + Image file). Invokes Qwen2.5-VL / Gemini Vision with local hazard fallback to return structured validation (`verdict`: `MATCH`, `MISMATCH`, or `UNCERTAIN`, detected municipal defect, confidence score, and explanation).
+* `GET /api/v1/complaints/media-stream/{filename:path}` — High-performance audio/image media streaming endpoint supporting standard HTTP `Range` headers (`206 Partial Content`). Enables smooth voice note scrubbing and instant playback on officer and citizen dashboards.
 * `GET /api/v1/complaints` — High-performance complaint retrieval with SQLAlchemy eager loading (`joinedload` and `selectinload`), eliminating N+1 bottlenecks. Returns `image_verification_result`, `sla_duration_str`, `time_remaining_str`, `resolution_sla_status`, and `is_breached`. (Role-filtered: Citizen sees own, Officer sees assigned queue, Admin sees all).
 * `GET /api/v1/complaints/{id}` — Get full complaint details with AI inference, dual original/translated text, separated citizen reporting vs officer repair verification images, SLA status, and status history.
 * `GET /api/v1/complaints/{id}/evidence` — Retrieve multimodal evidence trust analysis and 4-gate verification diagnostic report with explicit `image_verification_result` (*"Image matches complaint"* vs *"Image does not match complaint"*).
@@ -533,9 +536,17 @@ DATABASE_URL=postgresql://user:password@ep-domain.neon.tech/neondb?sslmode=requi
 # JWT Secret Key
 SECRET_KEY=karnataka_civic_grievance_management_ai_secret_key_2026
 
-# AI Models
+# AI Models & Vision Providers
 SENTENCE_TRANSFORMER_MODEL=all-MiniLM-L6-v2
 YOLO_MODEL=CivicAI_YOLO11n_best.pt
+
+# Multimodal Vision Verification ("both", "qwen", or "gemini")
+VISION_PROVIDER=both
+HF_TOKEN=your_huggingface_api_token
+HUGGINGFACE_API_KEY=your_huggingface_api_token
+HUGGINGFACE_VISION_MODEL=Qwen/Qwen2.5-VL-3B-Instruct
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=models/gemini-2.5-flash
 ```
 
 ### 2. Backend Setup
@@ -597,6 +608,12 @@ python backend/test_e2e.py
 
 # 8. 11-Fix Comprehensive Verification Suite
 python backend/test_civic_fixes_verification.py
+
+# 9. AI-Powered Vision Verification & Officer Enhancements Suite
+python backend/test_all_enhancements.py
+
+# 10. Complaint Evidence Matching Flow Test Suite
+python backend/test_complaint_evidence_flow.py
 ```
 
 ### 5. Default Seeded Credentials

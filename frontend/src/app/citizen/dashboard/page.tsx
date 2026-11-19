@@ -10,9 +10,9 @@ import {
   Clock, AlertTriangle, MessageSquare, Globe, Navigation,
   ArrowRight, Mic, MicOff, Star, ThumbsUp, ThumbsDown,
   Shield, TriangleAlert, RefreshCw, Volume2, Sparkles,
-  Users, Layers, ExternalLink
+  Users, Layers, ExternalLink, Wrench, ZoomIn, Eye, X
 } from 'lucide-react';
-import { api, tokenStorage } from '@/lib/api';
+import { api, tokenStorage, getMediaUrl } from '@/lib/api';
 import { toast } from 'sonner';
 
 const MapComponent = dynamic(() => import('@/components/MapComponent'), {
@@ -157,6 +157,17 @@ function statusClass(status: string) {
   return m[status] || 'bg-blue-100 text-blue-800';
 }
 
+function cleanVerificationDetails(details?: string | null): string {
+  if (!details) return '';
+  return details
+    .replace(/ℹ️\s*Photo lacks EXIF GPS metadata[^.]*\.?/gi, '')
+    .replace(/ℹ️\s*EXIF timestamp missing[^.]*\.?/gi, '')
+    .replace(/EXIF GPS metadata missing[^.]*\.?/gi, '')
+    .replace(/EXIF timestamp missing[^.]*\.?/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 // ── 6-Stage Parent Progress Stepper ─────────────────────────────────────────
 function ParentProgressStepper({ status, evidenceCheck, isReopened }: { status: string; evidenceCheck?: any; isReopened?: boolean }) {
   const stages = [
@@ -274,14 +285,51 @@ export default function CitizenDashboard() {
   const [isDuplicateChecking, setIsDuplicateChecking] = useState(false);
   const [duplicateWarning, setDuplicateWarning] = useState<any>(null);
   const [duplicateResultModal, setDuplicateResultModal] = useState<any>(null);
+  const [evidenceMismatchError, setEvidenceMismatchError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Citizen verification modal
+  // AI Multimodal Evidence Verification (Qwen2.5-VL / Gemini)
+  const [isVerifyingEvidence, setIsVerifyingEvidence] = useState(false);
+  const [evidenceVerificationResult, setEvidenceVerificationResult] = useState<{
+    verdict: 'MATCH' | 'MISMATCH' | 'UNCERTAIN' | null;
+    detected_issue?: string;
+    explanation?: string;
+    provider?: string;
+    is_valid?: boolean;
+  } | null>(null);
+  const [allowManualReview, setAllowManualReview] = useState(false);
+
+  // Citizen verification modal & photo inspection lightbox
   const [isVerifyModalOpen, setIsVerifyModalOpen] = useState(false);
   const [verifyComplaint, setVerifyComplaint] = useState<any>(null);
   const [feedbackRating, setFeedbackRating] = useState(5);
   const [feedbackRemarks, setFeedbackRemarks] = useState('');
   const [isVerifying, setIsVerifying] = useState(false);
+  const [previewImage, setPreviewImage] = useState<{ url: string; title: string; subtitle?: string } | null>(null);
+
+  const getImageSrc = (url?: string) => {
+    if (!url) return '';
+    return getMediaUrl(url);
+  };
+
+  const getDirectUrl = (url?: string) => {
+    if (!url) return '';
+    if (url.startsWith('http://') || url.startsWith('https://')) return url;
+    const clean = url.startsWith('/') ? url : '/' + url;
+    return `http://127.0.0.1:8000${clean}`;
+  };
+
+  const getResolutionImages = (complaint: any) => {
+    return (complaint?.images || []).filter((i: any) => 
+      i.image_type && i.image_type.toLowerCase() === 'resolution'
+    );
+  };
+
+  const getReportingImages = (complaint: any) => {
+    return (complaint?.images || []).filter((i: any) => 
+      !i.image_type || i.image_type.toLowerCase() === 'reporting' || i.image_type.toLowerCase() === 'citizen'
+    );
+  };
 
   async function loadDashboardData() {
     try {
@@ -415,13 +463,80 @@ export default function CitizenDashboard() {
     finally { setIsDuplicateChecking(false); }
   };
 
-  const handleSubmitGrievance = async (duplicateOfId?: number) => {
+  const runEvidenceVerification = async (f: File, descText: string, catId?: string) => {
+    setIsVerifyingEvidence(true);
+    setEvidenceMismatchError(null);
+    setAllowManualReview(false);
+    try {
+      const fd = new FormData();
+      fd.append('file', f);
+      if (descText && descText.trim()) {
+        fd.append('description', descText.trim());
+      }
+      if (catId && catId !== 'auto') {
+        fd.append('category_id', catId);
+      } else if (aiPreview?.predicted_category_id) {
+        fd.append('category_id', aiPreview.predicted_category_id.toString());
+      }
+
+      const res = await api.verifyEvidence(fd);
+      const verdict = (res.verdict || res.semantic_match_status || (res.is_valid ? 'MATCH' : 'MISMATCH')) as 'MATCH' | 'MISMATCH' | 'UNCERTAIN';
+      const payload = {
+        verdict,
+        detected_issue: res.detected_issue || res.image_category,
+        explanation: res.mismatch_message || res.details || (verdict === 'MATCH' ? 'Image visibly supports complaint description.' : 'Image does not match complaint.'),
+        provider: res.provider || 'Qwen2.5-VL / Gemini Vision',
+        is_valid: res.is_valid,
+      };
+      setEvidenceVerificationResult(payload);
+
+      if (verdict === 'MISMATCH') {
+        const msg = payload.explanation || 'Uploaded photo does not match the complaint description.';
+        setEvidenceMismatchError(msg);
+        toast.error(`Evidence Mismatch: ${msg}`, { duration: 6000 });
+      } else if (verdict === 'UNCERTAIN') {
+        toast.warning('Image appears ambiguous or unclear. You may provide a clearer photo or submit for manual review.');
+      } else {
+        toast.success(`AI Vision Verified: Photo matches '${payload.detected_issue || "complaint"}'`);
+      }
+      return payload;
+    } catch (err: any) {
+      console.warn("Evidence pre-verification error:", err);
+      return null;
+    } finally {
+      setIsVerifyingEvidence(false);
+    }
+  };
+
+  const handleSubmitGrievance = async (duplicateOfId?: number, bypassVerification = false) => {
     if (!imageFile) {
       toast.error('Evidence photo is mandatory. Please capture or upload a clear photo of the civic issue.');
       return;
     }
+
+    // Step 1: Pre-submission Multimodal Verification Gate
+    if (!bypassVerification) {
+      let verification = evidenceVerificationResult;
+      if (!verification) {
+        verification = await runEvidenceVerification(imageFile, description, selectedCategoryId);
+      }
+
+      if (verification) {
+        if (verification.verdict === 'MISMATCH') {
+          setEvidenceMismatchError(verification.explanation || 'Uploaded photo does not match complaint description.');
+          toast.error('Submission blocked: Evidence image does not match the reported issue.');
+          return;
+        }
+        if (verification.verdict === 'UNCERTAIN' && !allowManualReview) {
+          toast.warning('Image is ambiguous or unclear. Please upload a clearer photo or confirm submission for manual officer review.');
+          return;
+        }
+      }
+    }
+
+    setEvidenceMismatchError(null);
     setIsSubmitting(true);
-    const tid = toast.loading(duplicateOfId ? 'Linking to issue...' : 'Running AI pipeline & routing...');
+    const tid = toast.loading(duplicateOfId ? 'Linking to issue...' : 'Verifying evidence & routing complaint...');
     try {
       const fd = new FormData();
       fd.append('description', description || (audioFile ? 'Voice complaint' : 'Civic issue reported via photo evidence'));
@@ -461,14 +576,23 @@ export default function CitizenDashboard() {
 
       setDescription(''); setImageFile(null); setAudioFile(null); setGpsAccuracy(null);
       setAiPreview(null); setSelectedDeptCode('auto'); setSelectedCategoryId('auto');
-      setDuplicateWarning(null); setIsFormOpen(false);
+      setDuplicateWarning(null); setEvidenceMismatchError(null); setIsFormOpen(false);
+      setEvidenceVerificationResult(null); setAllowManualReview(false);
       await loadDashboardData();
       if (res.is_duplicate) {
         setSelectedComplaint(res);
       }
     } catch (err: any) {
       toast.dismiss(tid);
-      toast.error(err.message || 'Failed to register complaint.');
+      const errMsg = err.message || 'Failed to register complaint.';
+      toast.error(errMsg, { duration: 6000 });
+      if (
+        errMsg.toLowerCase().includes('evidence verification failed') ||
+        errMsg.toLowerCase().includes('does not match') ||
+        errMsg.toLowerCase().includes('mismatch')
+      ) {
+        setEvidenceMismatchError(errMsg);
+      }
     } finally { setIsSubmitting(false); }
   };
 
@@ -639,16 +763,61 @@ export default function CitizenDashboard() {
                     </div>
                   )}
 
-                  {/* Pending verification banner */}
+                  {/* Pending verification banner with Officer Work Photo Preview */}
                   {c.status === 'Resolved' && c.citizen_verified === null && (
-                    <div className="mt-2 bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 rounded-lg px-2 py-1 flex items-center justify-between">
-                      <span className="text-[10px] font-bold text-amber-700 dark:text-amber-400">⏳ Awaiting your verification</span>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); openVerifyModal(c); }}
-                        className="text-[10px] bg-amber-600 hover:bg-amber-700 text-white px-2 py-0.5 rounded font-bold transition"
-                      >
-                        Verify
-                      </button>
+                    <div className="mt-2.5 bg-gradient-to-r from-amber-50 to-orange-50 dark:from-amber-950/40 dark:to-orange-950/40 border border-amber-300 dark:border-amber-700/80 rounded-xl p-2.5 shadow-sm space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-black text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                          <span className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-ping"></span>
+                          <span>⏳ Awaiting your verification</span>
+                        </span>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); openVerifyModal(c); }}
+                          className="text-[10px] bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 rounded-lg font-bold shadow-sm transition flex items-center gap-1"
+                        >
+                          <ThumbsUp className="h-3 w-3" /> Verify
+                        </button>
+                      </div>
+
+                      {getResolutionImages(c).length > 0 ? (
+                        <div 
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedComplaint(c);
+                          }}
+                          className="flex items-center gap-2.5 bg-white/90 dark:bg-slate-900/90 p-1.5 rounded-lg border border-amber-200 dark:border-amber-800/60 hover:bg-amber-50/50 dark:hover:bg-slate-800 transition cursor-pointer"
+                        >
+                          <div className="relative w-12 h-12 rounded-lg overflow-hidden shrink-0 border border-amber-300 dark:border-amber-700 bg-slate-100 dark:bg-slate-800">
+                            <img
+                              src={getImageSrc(getResolutionImages(c)[0].image_url)}
+                              alt="Officer Work Proof"
+                              className="w-full h-full object-cover"
+                              onError={(e: any) => {
+                                const target = e.currentTarget;
+                                if (!target.dataset.tried) {
+                                  target.dataset.tried = '1';
+                                  target.src = getDirectUrl(getResolutionImages(c)[0].image_url);
+                                }
+                              }}
+                            />
+                            <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity">
+                              <ZoomIn className="h-3 w-3 text-white" />
+                            </div>
+                          </div>
+                          <div className="flex-1 min-w-0 text-[10px]">
+                            <span className="font-extrabold text-emerald-700 dark:text-emerald-400 block truncate">
+                              📸 Officer Work Photo Attached
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400 block truncate">
+                              Click to view proof & confirm fix
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-[10px] text-amber-700 dark:text-amber-400 font-medium">
+                          Officer has marked this resolved. Please verify if the issue was fixed.
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -801,7 +970,7 @@ export default function CitizenDashboard() {
                   )}
 
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">
-                    {selectedComplaint.evidence_check.verification_details}
+                    {cleanVerificationDetails(selectedComplaint.evidence_check.verification_details)}
                   </p>
                 </div>
               )}
@@ -873,29 +1042,286 @@ export default function CitizenDashboard() {
                 </div>
               )}
 
-              {/* Citizen verification action */}
-              {selectedComplaint.status === 'Resolved' && selectedComplaint.citizen_verified === null && (
-                <div className="border-t border-slate-100 dark:border-slate-800 pt-3">
-                  <p className="text-xs font-bold text-slate-700 dark:text-slate-200 mb-2">
-                    ✅ Officer has marked this Resolved. Was the issue fixed?
-                  </p>
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => openVerifyModal(selectedComplaint)}
-                      className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2 rounded-lg transition"
-                    >
-                      <ThumbsUp className="h-4 w-4" /> Verify & Respond
-                    </button>
+              {/* ── Active Reporting Photos (When in progress or initial state) ── */}
+              {selectedComplaint.status !== 'Resolved' && getReportingImages(selectedComplaint).length > 0 && (
+                <div className="bg-slate-50 dark:bg-slate-800/40 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <ImageIcon className="h-4 w-4 text-blue-500" />
+                      <span>Original Reported Photo</span>
+                    </span>
+                    <span className="text-[10px] text-slate-400">Citizen Evidence</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {getReportingImages(selectedComplaint).map((img: any) => (
+                      <div 
+                        key={img.id}
+                        className="relative aspect-video rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 group cursor-pointer"
+                        onClick={() => setPreviewImage({
+                          url: getImageSrc(img.image_url),
+                          title: "Original Reported Photo",
+                          subtitle: `Complaint #${selectedComplaint.id} — ${selectedComplaint.category_name}`
+                        })}
+                      >
+                        <img
+                          src={getImageSrc(img.image_url)}
+                          alt="Citizen Report Photo"
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                          onError={(e: any) => {
+                            const target = e.currentTarget;
+                            if (!target.dataset.tried) {
+                              target.dataset.tried = '1';
+                              target.src = getDirectUrl(img.image_url);
+                            }
+                          }}
+                        />
+                        <div className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <span className="bg-black/75 text-white text-[9px] px-1.5 py-0.5 rounded font-bold shadow flex items-center gap-0.5">
+                            <ZoomIn className="h-2.5 w-2.5" /> View
+                          </span>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
 
-              {/* Feedback shown if already verified */}
-              {selectedComplaint.citizen_verified !== null && (
-                <div className="bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800 rounded-lg px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 font-semibold">
-                  {selectedComplaint.citizen_verified
-                    ? `✅ Resolution verified by you. Rated ${selectedComplaint.citizen_feedback_rating || 5}/5 stars.`
-                    : '🔄 Resolution rejected by you. Complaint has been reopened.'}
+              {/* ── Work Done by Officer / Awaiting Your Verification Showcase ── */}
+              {(selectedComplaint.status === 'Resolved' || getResolutionImages(selectedComplaint).length > 0) && (
+                <div className="bg-gradient-to-br from-amber-50/80 via-white to-emerald-50/60 dark:from-slate-900 dark:via-slate-900 dark:to-slate-850 border-2 border-amber-300 dark:border-amber-700/80 rounded-2xl p-4 shadow-sm space-y-4">
+                  {/* Card Header */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-amber-200 dark:border-slate-800 pb-3">
+                    <div className="flex items-center gap-2">
+                      <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shadow-sm shrink-0">
+                        <Wrench className="h-4 w-4" />
+                      </div>
+                      <div>
+                        <h4 className="font-extrabold text-sm text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                          <span>Work Done by Officer</span>
+                          {selectedComplaint.citizen_verified === null ? (
+                            <span className="text-[10px] bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 px-2 py-0.5 rounded-full font-black uppercase tracking-wider animate-pulse">
+                              ⏳ Awaiting your verification
+                            </span>
+                          ) : selectedComplaint.citizen_verified ? (
+                            <span className="text-[10px] bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 px-2 py-0.5 rounded-full font-bold">
+                              ✅ Verified by You
+                            </span>
+                          ) : (
+                            <span className="text-[10px] bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 px-2 py-0.5 rounded-full font-bold">
+                              🔄 Reopened
+                            </span>
+                          )}
+                        </h4>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                          Inspect the officer's submitted work proof photo below to check if the issue is properly fixed.
+                        </p>
+                      </div>
+                    </div>
+
+                    {getResolutionImages(selectedComplaint).length > 0 && (
+                      <span className="text-[10px] font-extrabold text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/60 px-2.5 py-1 rounded-full border border-emerald-300 dark:border-emerald-800 self-start sm:self-auto">
+                        📸 {getResolutionImages(selectedComplaint).length} Resolution Proof Photo(s)
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Officer Notes & Remarks */}
+                  {(() => {
+                    const resolvedHist = (selectedComplaint.status_history || [])
+                      .slice()
+                      .reverse()
+                      .find((h: any) => h.status === 'Resolved');
+                    const remarks = resolvedHist?.remarks || 'Work completed by field team.';
+                    const officerName = resolvedHist?.changed_by_name || selectedComplaint.assigned_officer_name || 'Field Officer';
+                    return (
+                      <div className="bg-white/95 dark:bg-slate-950/80 p-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-extrabold text-slate-700 dark:text-slate-300">Officer Remediation Report:</span>
+                          <span className="text-slate-400 font-medium">Submitted by {officerName}</span>
+                        </div>
+                        <p className="italic text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-slate-900 p-2 rounded-lg border border-slate-100 dark:border-slate-800/60 text-xs">
+                          "{remarks}"
+                        </p>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Visual Evidence Showcase: Before (Citizen Report) vs After (Officer Repair) */}
+                  <div className="space-y-2">
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                      Visual Proof Comparison (Before vs After)
+                    </span>
+                    {(() => {
+                      const resImgs = getResolutionImages(selectedComplaint);
+                      const repImgs = getReportingImages(selectedComplaint);
+
+                      return (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                          {/* 1. Before: Original Citizen Report */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-extrabold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                                <span className="w-2.5 h-2.5 rounded-full bg-blue-500"></span>
+                                <span>1. Reported Issue (Before)</span>
+                              </span>
+                              <span className="text-[10px] font-medium text-slate-400">Citizen Evidence</span>
+                            </div>
+                            {repImgs.length > 0 ? (
+                              <div 
+                                className="relative aspect-video rounded-xl overflow-hidden border-2 border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 group shadow-sm cursor-pointer"
+                                onClick={() => setPreviewImage({
+                                  url: getImageSrc(repImgs[0].image_url),
+                                  title: "Original Citizen Report (Before Fix)",
+                                  subtitle: `Complaint #${selectedComplaint.id} — ${selectedComplaint.category_name}`
+                                })}
+                              >
+                                <img
+                                  src={getImageSrc(repImgs[0].image_url)}
+                                  alt="Reported Condition Before"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  onError={(e: any) => {
+                                    const target = e.currentTarget;
+                                    if (!target.dataset.tried) {
+                                      target.dataset.tried = '1';
+                                      target.src = getDirectUrl(repImgs[0].image_url);
+                                    }
+                                  }}
+                                />
+                                <div className="absolute top-2 right-2 opacity-90 group-hover:opacity-100 transition-opacity">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPreviewImage({
+                                        url: getImageSrc(repImgs[0].image_url),
+                                        title: "Original Citizen Report (Before Fix)",
+                                        subtitle: `Complaint #${selectedComplaint.id} — ${selectedComplaint.category_name}`
+                                      });
+                                    }}
+                                    className="bg-black/75 hover:bg-black text-white text-[10px] px-2 py-1 rounded-md font-bold shadow flex items-center gap-1"
+                                  >
+                                    <ZoomIn className="h-3 w-3" /> Zoom
+                                  </button>
+                                </div>
+                                <div className="absolute bottom-0 inset-x-0 bg-slate-900/80 backdrop-blur-xs p-1 text-[10px] text-white font-semibold text-center">
+                                  📸 Reported Condition
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex flex-col items-center justify-center aspect-video rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 p-4 text-center">
+                                <ImageIcon className="h-6 w-6 text-slate-400 mb-1" />
+                                <span className="text-[11px] text-slate-400">No original photo submitted</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* 2. After: Officer Completed Work */}
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-extrabold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                                <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-ping"></span>
+                                <span>2. Completed Work (After)</span>
+                              </span>
+                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 dark:bg-emerald-950 dark:text-emerald-300 px-2 py-0.5 rounded-full">
+                                Officer Proof
+                              </span>
+                            </div>
+                            {resImgs.length > 0 ? (
+                              <div 
+                                className="relative aspect-video rounded-xl overflow-hidden border-2 border-emerald-400 dark:border-emerald-600 bg-slate-100 dark:bg-slate-800 group shadow-md ring-2 ring-emerald-500/20 cursor-pointer"
+                                onClick={() => setPreviewImage({
+                                  url: getImageSrc(resImgs[0].image_url),
+                                  title: "Officer Completed Work Proof (After)",
+                                  subtitle: `Resolution proof submitted for Complaint #${selectedComplaint.id}`
+                                })}
+                              >
+                                <img
+                                  src={getImageSrc(resImgs[0].image_url)}
+                                  alt="Officer Resolution Work Proof"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  onError={(e: any) => {
+                                    const target = e.currentTarget;
+                                    if (!target.dataset.tried) {
+                                      target.dataset.tried = '1';
+                                      target.src = getDirectUrl(resImgs[0].image_url);
+                                    }
+                                  }}
+                                />
+                                <div className="absolute top-2 right-2 opacity-95 group-hover:opacity-100 transition-opacity">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPreviewImage({
+                                        url: getImageSrc(resImgs[0].image_url),
+                                        title: "Officer Completed Work Proof (After)",
+                                        subtitle: `Resolution proof submitted for Complaint #${selectedComplaint.id}`
+                                      });
+                                    }}
+                                    className="bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] px-2.5 py-1 rounded-md font-bold shadow flex items-center gap-1"
+                                  >
+                                    <ZoomIn className="h-3 w-3" /> Inspect Photo
+                                  </button>
+                                </div>
+                                <div className="absolute bottom-0 inset-x-0 bg-emerald-950/85 backdrop-blur-xs p-1 text-[10px] text-white font-bold text-center flex items-center justify-center gap-1">
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
+                                  <span>Officer Submitted Work Photo</span>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex flex-col items-center justify-center aspect-video rounded-xl border-2 border-dashed border-amber-300 dark:border-amber-700 bg-amber-50/50 dark:bg-amber-950/20 p-4 text-center">
+                                <ImageIcon className="h-6 w-6 text-amber-500 mb-1" />
+                                <span className="text-[11px] font-bold text-amber-800 dark:text-amber-300">Photo Proof Not Attached</span>
+                                <p className="text-[10px] text-slate-500">Officer marked as resolved without photo.</p>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Citizen Action Verification Callout */}
+                  {selectedComplaint.status === 'Resolved' && selectedComplaint.citizen_verified === null && (
+                    <div className="bg-amber-100/80 dark:bg-amber-950/50 p-4 rounded-xl border border-amber-300 dark:border-amber-800/80 space-y-3">
+                      <div className="flex items-center gap-2 text-xs font-black text-amber-900 dark:text-amber-200">
+                        <Info className="h-4 w-4 text-amber-600 shrink-0" />
+                        <span>Does the photo above confirm the work is completed to your satisfaction?</span>
+                      </div>
+                      <div className="flex flex-col sm:flex-row gap-2.5">
+                        <button
+                          onClick={() => openVerifyModal(selectedComplaint)}
+                          className="flex-1 flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black py-2.5 px-4 rounded-xl shadow-md transition cursor-pointer"
+                        >
+                          <ThumbsUp className="h-4 w-4" /> Yes, Work Done (Approve & Close)
+                        </button>
+                        <button
+                          onClick={() => openVerifyModal(selectedComplaint)}
+                          className="flex-1 flex items-center justify-center gap-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-black py-2.5 px-4 rounded-xl shadow-md transition cursor-pointer"
+                        >
+                          <ThumbsDown className="h-4 w-4" /> No, Issue Persists (Reject & Reopen)
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Completed Feedback Banner */}
+                  {selectedComplaint.citizen_verified !== null && (
+                    <div className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between ${
+                      selectedComplaint.citizen_verified
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+                        : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-300'
+                    }`}>
+                      <span className="flex items-center gap-1.5">
+                        {selectedComplaint.citizen_verified 
+                          ? `✅ Resolution verified by you. Rated ${selectedComplaint.citizen_feedback_rating || 5}/5 stars.` 
+                          : '🔄 Resolution rejected by you. Complaint has been reopened.'}
+                      </span>
+                      {selectedComplaint.citizen_feedback_rating && (
+                        <span className="text-amber-500">{'⭐'.repeat(selectedComplaint.citizen_feedback_rating)}</span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1093,7 +1519,7 @@ export default function CitizenDashboard() {
                 <label className="block text-xs font-bold text-slate-600 dark:text-slate-300 mb-1">
                   Evidence Photo <span className="text-rose-500 font-extrabold">* (Compulsory)</span>
                 </label>
-                <label className={`flex flex-col items-center justify-center border-2 border-dashed ${!imageFile ? 'border-amber-300 dark:border-amber-600 bg-amber-50/40 dark:bg-amber-950/20' : 'border-emerald-300 dark:border-emerald-600 bg-emerald-50/30 dark:bg-emerald-950/20'} rounded-xl p-4 cursor-pointer hover:border-blue-400 dark:hover:border-blue-600 transition`}>
+                <label className={`flex flex-col items-center justify-center border-2 border-dashed ${evidenceMismatchError ? 'border-rose-400 dark:border-rose-600 bg-rose-50/50 dark:bg-rose-950/20' : !imageFile ? 'border-amber-300 dark:border-amber-600 bg-amber-50/40 dark:bg-amber-950/20' : 'border-emerald-300 dark:border-emerald-600 bg-emerald-50/30 dark:bg-emerald-950/20'} rounded-xl p-4 cursor-pointer hover:border-blue-400 dark:hover:border-blue-600 transition`}>
                   {imageFile ? (
                     <div className="flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-400 font-semibold">
                       <CheckCircle2 className="h-4 w-4" /> {imageFile.name}
@@ -1102,11 +1528,121 @@ export default function CitizenDashboard() {
                     <>
                       <ImageIcon className="h-6 w-6 text-amber-500 mb-1" />
                       <span className="text-xs font-bold text-slate-700 dark:text-slate-200">Click to capture / upload evidence photo *</span>
-                      <span className="text-[10px] text-slate-500">Image is mandatory for Phase 5 multimodal verification</span>
+                      <span className="text-[10px] text-slate-500">Image is mandatory for multimodal evidence verification</span>
                     </>
                   )}
-                  <input type="file" accept="image/*" className="hidden" onChange={(e) => e.target.files?.[0] && setImageFile(e.target.files[0])} />
+                  <input type="file" accept="image/*" className="hidden" onChange={(e) => {
+                    if (e.target.files?.[0]) {
+                      const f = e.target.files[0];
+                      setImageFile(f);
+                      setEvidenceMismatchError(null);
+                      setEvidenceVerificationResult(null);
+                      setAllowManualReview(false);
+                      if (description.trim().length >= 3) {
+                        runEvidenceVerification(f, description, selectedCategoryId);
+                      }
+                    }
+                  }} />
                 </label>
+
+                {/* AI Vision Verification Loading State */}
+                {isVerifyingEvidence && (
+                  <div className="mt-2.5 bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-xl p-3 flex items-center gap-3 animate-pulse">
+                    <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
+                    <div className="text-xs text-blue-900 dark:text-blue-200">
+                      <p className="font-bold">🤖 AI Vision Verifying Evidence...</p>
+                      <p className="text-[11px] text-blue-700 dark:text-blue-300">Checking photo alignment with Qwen2.5-VL & Multimodal Vision models.</p>
+                    </div>
+                  </div>
+                )}
+
+                {/* Structured Verification Result */}
+                {!isVerifyingEvidence && evidenceVerificationResult && (
+                  <div className="mt-2.5 space-y-2">
+                    {evidenceVerificationResult.verdict === 'MATCH' && (
+                      <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-xl p-3 flex items-start gap-2.5">
+                        <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                        <div className="text-xs text-emerald-900 dark:text-emerald-200">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold">AI Vision Match Confirmed</span>
+                            <span className="text-[10px] bg-emerald-100 dark:bg-emerald-900 text-emerald-800 dark:text-emerald-300 font-mono px-1.5 py-0.5 rounded">
+                              {evidenceVerificationResult.provider || 'Qwen2.5-VL'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-emerald-800 dark:text-emerald-300">{evidenceVerificationResult.explanation}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {evidenceVerificationResult.verdict === 'MISMATCH' && (
+                      <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl p-3 flex items-start gap-2.5">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <div className="text-xs text-rose-900 dark:text-rose-200">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold">⛔ Evidence Mismatch — Submission Blocked</span>
+                            <span className="text-[10px] bg-rose-100 dark:bg-rose-900 text-rose-800 dark:text-rose-300 font-mono px-1.5 py-0.5 rounded">
+                              {evidenceVerificationResult.provider || 'Qwen2.5-VL'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-rose-800 dark:text-rose-300">{evidenceVerificationResult.explanation}</p>
+                          <p className="mt-1 text-[11px] font-medium text-rose-700 dark:text-rose-400">Please choose or capture a photo showing the reported civic hazard to proceed.</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {evidenceVerificationResult.verdict === 'UNCERTAIN' && (
+                      <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 rounded-xl p-3 space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                          <div className="text-xs text-amber-900 dark:text-amber-200">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-bold">⚠️ Ambiguous or Unclear Evidence Photo</span>
+                              <span className="text-[10px] bg-amber-100 dark:bg-amber-900 text-amber-800 dark:text-amber-300 font-mono px-1.5 py-0.5 rounded">
+                                {evidenceVerificationResult.provider || 'Qwen2.5-VL'}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-amber-800 dark:text-amber-300">{evidenceVerificationResult.explanation}</p>
+                          </div>
+                        </div>
+                        <div className="flex gap-2 pt-1 border-t border-amber-200 dark:border-amber-800">
+                          <label className="flex-1 bg-white dark:bg-slate-800 hover:bg-slate-100 text-slate-800 dark:text-slate-200 text-xs font-bold py-2 rounded-lg text-center cursor-pointer border border-amber-300 dark:border-amber-700 transition">
+                            📸 Upload Clearer Photo
+                            <input type="file" accept="image/*" className="hidden" onChange={(e) => {
+                              if (e.target.files?.[0]) {
+                                const f = e.target.files[0];
+                                setImageFile(f);
+                                setEvidenceVerificationResult(null);
+                                runEvidenceVerification(f, description, selectedCategoryId);
+                              }
+                            }} />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAllowManualReview(true);
+                              handleSubmitGrievance(undefined, true);
+                            }}
+                            disabled={isSubmitting}
+                            className="flex-1 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold py-2 rounded-lg shadow-sm transition"
+                          >
+                            🛡️ Flag for Manual Review & Submit
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {evidenceMismatchError && !evidenceVerificationResult && (
+                  <div className="mt-2 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl p-3 flex items-start gap-2.5">
+                    <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    <div className="text-xs text-rose-800 dark:text-rose-300">
+                      <p className="font-bold">Evidence Verification Failed</p>
+                      <p className="mt-0.5 leading-relaxed">{evidenceMismatchError}</p>
+                      <p className="mt-1 text-[11px] font-medium text-rose-600 dark:text-rose-400">Please choose or capture a photo matching your issue description to proceed.</p>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Duplicate Warning */}
@@ -1134,14 +1670,14 @@ export default function CitizenDashboard() {
                   <div className="flex gap-2 pt-1">
                     <button
                       onClick={() => handleSubmitGrievance(duplicateWarning.duplicate_of_id)}
-                      disabled={isSubmitting}
+                      disabled={isSubmitting || isVerifyingEvidence}
                       className="flex-1 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold py-2.5 rounded-xl flex items-center justify-center gap-1.5 shadow-sm transition"
                     >
                       <ArrowRight className="h-3.5 w-3.5" /> Link Report (Get Report ID)
                     </button>
                     <button
                       onClick={() => handleSubmitGrievance()}
-                      disabled={isSubmitting}
+                      disabled={isSubmitting || isVerifyingEvidence}
                       className="flex-1 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-bold py-2.5 rounded-xl hover:bg-amber-100 dark:hover:bg-amber-900/30 transition"
                     >
                       File as Separate
@@ -1153,11 +1689,21 @@ export default function CitizenDashboard() {
               {!duplicateWarning?.is_duplicate && (
                 <button
                   onClick={() => handleSubmitGrievance()}
-                  disabled={isSubmitting || !imageFile}
+                  disabled={
+                    isSubmitting ||
+                    isVerifyingEvidence ||
+                    !imageFile ||
+                    evidenceVerificationResult?.verdict === 'MISMATCH' ||
+                    (evidenceVerificationResult?.verdict === 'UNCERTAIN' && !allowManualReview)
+                  }
                   className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 dark:disabled:bg-slate-700 text-white font-bold py-3 rounded-xl text-sm flex items-center justify-center gap-2 transition"
                 >
                   {isSubmitting ? (
                     <><Loader2 className="h-4 w-4 animate-spin" /> Processing & Routing...</>
+                  ) : isVerifyingEvidence ? (
+                    <><Loader2 className="h-4 w-4 animate-spin" /> 🤖 Verifying Evidence with AI Vision...</>
+                  ) : evidenceVerificationResult?.verdict === 'MISMATCH' ? (
+                    <><AlertTriangle className="h-4 w-4" /> Submission Blocked (Photo Mismatch)</>
                   ) : (
                     <><MessageSquare className="h-4 w-4" /> Submit Complaint</>
                   )}
@@ -1175,22 +1721,95 @@ export default function CitizenDashboard() {
             <h2 className="font-extrabold text-xl text-slate-900 dark:text-white mb-1">Verify Resolution</h2>
             <p className="text-xs text-slate-500 mb-4">Complaint #{verifyComplaint.id} — {verifyComplaint.category_name}</p>
 
-            {/* Resolution images */}
-            {verifyComplaint.images?.filter((i: any) => i.image_type === 'Resolution').length > 0 && (
-              <div className="mb-4">
-                <p className="text-xs font-bold text-slate-600 dark:text-slate-300 mb-1.5">Resolution Evidence Photos:</p>
-                <div className="flex gap-2 overflow-x-auto">
-                  {verifyComplaint.images.filter((i: any) => i.image_type === 'Resolution').map((img: any) => (
-                    <img
-                      key={img.id}
-                      src={`http://127.0.0.1:8000${img.image_url}`}
-                      alt="Resolution"
-                      className="h-28 w-auto object-cover rounded-lg border border-slate-200 dark:border-slate-700"
-                    />
-                  ))}
+            {/* Visual Resolution Proof in Modal */}
+            {(() => {
+              const resImgs = getResolutionImages(verifyComplaint);
+              const repImgs = getReportingImages(verifyComplaint);
+              if (resImgs.length === 0 && repImgs.length === 0) return null;
+
+              return (
+                <div className="mb-4 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                      <Wrench className="h-3.5 w-3.5 text-emerald-600" />
+                      <span>Officer Submitted Work Photo:</span>
+                    </span>
+                    <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold bg-emerald-50 dark:bg-emerald-950 px-2 py-0.5 rounded-full">
+                      Inspect photo below
+                    </span>
+                  </div>
+
+                  {resImgs.length > 0 ? (
+                    <div className="space-y-2">
+                      <div className="relative h-48 sm:h-52 w-full rounded-xl overflow-hidden border-2 border-emerald-400 dark:border-emerald-600 bg-slate-100 dark:bg-slate-800 shadow-sm group">
+                        <img
+                          src={getImageSrc(resImgs[0].image_url)}
+                          alt="Resolution Proof"
+                          className="w-full h-full object-cover"
+                          onError={(e: any) => {
+                            const target = e.currentTarget;
+                            if (!target.dataset.tried) {
+                              target.dataset.tried = '1';
+                              target.src = getDirectUrl(resImgs[0].image_url);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setPreviewImage({
+                            url: getImageSrc(resImgs[0].image_url),
+                            title: "Officer Completed Work (After Repair)",
+                            subtitle: `Resolution proof for Complaint #${verifyComplaint.id}`
+                          })}
+                          className="absolute top-2 right-2 bg-black/75 hover:bg-black text-white text-[10px] px-2 py-1 rounded-md font-bold shadow flex items-center gap-1 cursor-pointer"
+                        >
+                          <ZoomIn className="h-3 w-3" /> Zoom
+                        </button>
+                        <div className="absolute bottom-0 inset-x-0 bg-emerald-950/85 p-1 text-[10px] text-white text-center font-bold">
+                          📸 Officer Repair Evidence Photo
+                        </div>
+                      </div>
+
+                      {repImgs.length > 0 && (
+                        <div className="flex items-center gap-2 p-2 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700">
+                          <img
+                            src={getImageSrc(repImgs[0].image_url)}
+                            alt="Original Report"
+                            className="w-10 h-10 rounded-lg object-cover border border-slate-300 dark:border-slate-600 shrink-0"
+                            onError={(e: any) => {
+                              const target = e.currentTarget;
+                              if (!target.dataset.tried) {
+                                target.dataset.tried = '1';
+                                target.src = getDirectUrl(repImgs[0].image_url);
+                              }
+                            }}
+                          />
+                          <div className="text-[10px] flex-1">
+                            <span className="font-bold text-slate-700 dark:text-slate-300 block">Original Issue (Before)</span>
+                            <span className="text-slate-400">Compare with the repair photo above</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewImage({
+                              url: getImageSrc(repImgs[0].image_url),
+                              title: "Original Citizen Report (Before Fix)",
+                              subtitle: `Complaint #${verifyComplaint.id}`
+                            })}
+                            className="text-[10px] text-blue-600 dark:text-blue-400 hover:underline font-bold px-2 py-1 cursor-pointer"
+                          >
+                            Compare
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="p-3 bg-amber-50 dark:bg-amber-950/20 rounded-xl border border-dashed border-amber-300 text-xs text-amber-700">
+                      Officer marked as resolved without photo proof.
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="space-y-4">
               <div>
@@ -1348,6 +1967,43 @@ export default function CitizenDashboard() {
               >
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── High-Resolution Image Lightbox Modal ────────────────────────── */}
+      {previewImage && (
+        <div 
+          className="fixed inset-0 bg-black/85 backdrop-blur-md z-[60] flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div 
+            className="relative max-w-4xl w-full max-h-[92vh] flex flex-col bg-slate-900 border border-slate-700 rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 bg-slate-950 border-b border-slate-800 text-white">
+              <div>
+                <h3 className="font-bold text-sm text-white flex items-center gap-2">
+                  <span>{previewImage.title}</span>
+                </h3>
+                {previewImage.subtitle && (
+                  <p className="text-xs text-slate-400 mt-0.5">{previewImage.subtitle}</p>
+                )}
+              </div>
+              <button 
+                onClick={() => setPreviewImage(null)}
+                className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 text-white flex items-center justify-center transition cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto flex items-center justify-center p-2 sm:p-4 bg-black/50">
+              <img
+                src={previewImage.url}
+                alt={previewImage.title}
+                className="max-h-[75vh] w-auto max-w-full object-contain rounded-lg shadow-lg"
+              />
             </div>
           </div>
         </div>

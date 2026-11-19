@@ -1,5 +1,32 @@
 const API_BASE = "http://127.0.0.1:8000/api/v1";
 
+/**
+ * Resolves a media file path or URL to an absolute stream URL.
+ * Automatically targets the dedicated media-stream endpoint with range request support
+ * and fallback to direct static upload path.
+ */
+export function getMediaUrl(url: string | null | undefined): string {
+  if (!url) return "";
+  if (url.startsWith("http://") || url.startsWith("https://")) return url;
+
+  const cleanPath = url.startsWith("/") ? url.slice(1) : url;
+  const backendHost = (typeof window !== "undefined" && window.location.hostname && window.location.hostname !== "localhost")
+    ? `http://${window.location.hostname}:8000`
+    : "http://127.0.0.1:8000";
+
+  return `${backendHost}/api/v1/complaints/media-stream/${cleanPath}`;
+}
+
+export function getDirectStaticUrl(url: string | null | undefined): string {
+  if (!url) return "";
+  if (url.startsWith("http://") || url.startsWith("https://")) return url;
+  const cleanPath = url.startsWith("/") ? url.slice(1) : url;
+  const backendHost = (typeof window !== "undefined" && window.location.hostname && window.location.hostname !== "localhost")
+    ? `http://${window.location.hostname}:8000`
+    : "http://127.0.0.1:8000";
+  return `${backendHost}/${cleanPath.startsWith("static/") ? cleanPath : "static/" + cleanPath}`;
+}
+
 // Token storage helpers with localStorage & sessionStorage redundancy
 export const tokenStorage = {
   setToken: (token: string) => {
@@ -185,6 +212,13 @@ export const api = {
 
   checkDuplicate: async (formData: FormData) => {
     return apiFetch("/complaints/check-duplicate", {
+      method: "POST",
+      body: formData
+    });
+  },
+
+  verifyEvidence: async (formData: FormData) => {
+    return apiFetch("/complaints/verify-evidence", {
       method: "POST",
       body: formData
     });

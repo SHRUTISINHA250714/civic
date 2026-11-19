@@ -39,11 +39,21 @@ if settings.BACKEND_CORS_ORIGINS:
         allow_headers=["*"],
     )
 
+import mimetypes
+
+# Explicitly register audio mime types so browsers stream audio correctly
+mimetypes.add_type("audio/webm", ".webm")
+mimetypes.add_type("audio/wav", ".wav")
+mimetypes.add_type("audio/ogg", ".ogg")
+mimetypes.add_type("audio/mp4", ".m4a")
+
 # Ensure upload directory exists
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
 
-# Mount Static Files (to serve uploaded images)
-app.mount("/static", StaticFiles(directory="static"), name="static")
+# Mount Static Files (to serve uploaded images and audio)
+STATIC_DIR = str(ROOT_DIR / "static")
+os.makedirs(STATIC_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Include Routers
 app.include_router(auth.router, prefix=settings.API_V1_STR)

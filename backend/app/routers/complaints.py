@@ -7,7 +7,8 @@ import json
 from datetime import datetime
 from typing import List, Optional, Tuple, Dict, Set
 from PIL import Image
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Request
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy import func
 from backend.app.core.database import get_db
@@ -30,7 +31,7 @@ from backend.app.services import (
     check_duplicate_complaint, assign_officer_to_complaint,
     compute_evidence_trust, compute_sla_deadline, compute_response_sla_deadline,
     compute_resolution_sla_deadline, get_sla_summary, verify_resolution_evidence,
-    format_manual_review_remark
+    format_manual_review_remark, clean_gate_reasons
 )
 from backend.app.services.duplicate import haversine_distance
 
@@ -304,6 +305,194 @@ def preview_complaint_ai(
     }
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# POST /complaints/verify-evidence — Pre-submission evidence consistency check
+# ─────────────────────────────────────────────────────────────────────────────
+@router.post("/verify-evidence")
+def verify_complaint_evidence(
+    description:   Optional[str]        = Form(None),
+    category_id:   Optional[int]        = Form(None),
+    category_name: Optional[str]        = Form(None),
+    file:          UploadFile           = File(...),
+    db:            Session              = Depends(get_db),
+    current_user:  User                 = Depends(get_current_citizen)
+):
+    """
+    Validates uploaded image against complaint description and category prior to full submission.
+    Returns validation status, semantic match status, inferred image category, and mismatch reason.
+    """
+    file_ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
+    temp_filename = f"verify_{uuid.uuid4()}{file_ext}"
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    temp_path = os.path.join(settings.UPLOAD_DIR, temp_filename)
+
+    try:
+        with open(temp_path, "wb") as buf:
+            shutil.copyfileobj(file.file, buf)
+
+        desc = (description or "").strip()
+        translated_desc, _, _ = translate_text(desc) if desc else ("", "en", 0.0)
+
+        effective_cat = category_name or "General Civic"
+        if category_id:
+            c = db.query(ComplaintCategory).filter(ComplaintCategory.id == category_id).first()
+            if c:
+                effective_cat = c.name
+        elif desc:
+            pred_cat, _ = classify_complaint(translated_desc)
+            if pred_cat:
+                effective_cat = pred_cat
+
+        from datetime import datetime
+        evidence_res = compute_evidence_trust(
+            live_lat=12.9716,
+            live_lon=77.5946,
+            image_path=temp_path,
+            category_name=effective_cat,
+            submission_timestamp=datetime.utcnow(),
+            db=db,
+            complaint_description=translated_desc,
+            original_filename=file.filename if file else None,
+        )
+
+        sem_status = evidence_res.get("semantic_match_status", "MATCH")
+        is_indoor = (
+            evidence_res.get("image_category") == "Indoor Device / Screen" or
+            evidence_res.get("quality_check") == "INDOOR_DEVICE"
+        )
+        is_valid = (sem_status in ["MATCH", "PARTIAL_MATCH"]) and not is_indoor
+
+        reasons = clean_gate_reasons(evidence_res.get("gate_reasons"))
+        specific_reason = None
+        for r in reasons:
+            if "Semantic Mismatch" not in r:
+                specific_reason = r
+                break
+
+        img_category = evidence_res.get("image_category")
+        mismatch_message = None
+        if sem_status == "UNCERTAIN":
+            mismatch_message = (
+                "The uploaded image is blurry, distant, or ambiguous. "
+                "Please upload a clearer close-up photograph of the issue, or continue to submit for manual officer review."
+            )
+        elif sem_status == "MISMATCH":
+            if specific_reason:
+                mismatch_message = f"{specific_reason}. Please upload a photo that matches your complaint."
+            elif img_category:
+                mismatch_message = (
+                    f"Uploaded image depicts '{img_category}', which does not match your complaint description "
+                    f"('{effective_cat}'). Please upload an image showing the reported civic issue."
+                )
+            else:
+                mismatch_message = (
+                    f"Uploaded image does not visibly support the reported issue ('{effective_cat}'). "
+                    f"Please upload a photo showing the civic problem."
+                )
+        else:
+            mismatch_message = f"Evidence photo visibly supports reported issue ('{img_category or effective_cat}')."
+
+        return {
+            "is_valid": is_valid,
+            "verdict": sem_status,  # MATCH | MISMATCH | UNCERTAIN
+            "semantic_match_status": sem_status,
+            "semantic_confidence": evidence_res.get("semantic_confidence", 0.0),
+            "detected_issue": img_category or effective_cat,
+            "image_category": img_category,
+            "image_verification_result": evidence_res.get("image_verification_result"),
+            "mismatch_message": mismatch_message,
+            "details": evidence_res.get("verification_details"),
+            "gate_reasons": reasons,
+            "provider": getattr(settings, "VISION_PROVIDER", "both"),
+        }
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GET /complaints/media-stream/{filename:path} — Robust audio/image stream with range headers
+# ─────────────────────────────────────────────────────────────────────────────
+@router.get("/media-stream/{filename:path}")
+def stream_media(filename: str, request: Request):
+    """
+    Direct media streaming endpoint supporting byte-range requests and explicit audio/image MIME types.
+    Ensures audio playback (.webm, .wav) and image loading work across all browsers with full Range (206) seeking support.
+    """
+    clean_name = filename.replace("\\", "/").strip("/")
+    if clean_name.startswith("static/uploads/"):
+        clean_name = clean_name[len("static/uploads/"):]
+    elif clean_name.startswith("uploads/"):
+        clean_name = clean_name[len("uploads/"):]
+
+    file_path = os.path.join(settings.UPLOAD_DIR, clean_name)
+    if not os.path.exists(file_path):
+        alt_path = os.path.join(settings.ROOT_PROJECT_DIR, "static", clean_name)
+        if os.path.exists(alt_path):
+            file_path = alt_path
+        else:
+            raise HTTPException(status_code=404, detail="Media file not found")
+
+    ext = os.path.splitext(file_path)[1].lower()
+    media_types = {
+        ".webm": "audio/webm",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+    }
+    content_type = media_types.get(ext, "application/octet-stream")
+    file_size = os.path.getsize(file_path)
+
+    # Handle HTTP Byte-Range requests for seamless audio seeking and playback in HTML5 <audio>
+    range_header = request.headers.get("range")
+    if range_header:
+        range_match = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
+        if range_match:
+            start = int(range_match.group(1))
+            end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
+            start = max(0, min(start, file_size - 1))
+            end = min(end, file_size - 1)
+            chunk_length = end - start + 1
+
+            def iter_chunk():
+                with open(file_path, "rb") as f:
+                    f.seek(start)
+                    remaining = chunk_length
+                    while remaining > 0:
+                        chunk = f.read(min(remaining, 65536))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            resp_headers = {
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(chunk_length),
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+            }
+            return StreamingResponse(iter_chunk(), status_code=206, headers=resp_headers, media_type=content_type)
+
+    # Standard full response with Accept-Ranges declared
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(file_size),
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+    }
+    return FileResponse(file_path, media_type=content_type, headers=headers)
+
+
+
 import re
 
 def is_untranslated_script(text: Optional[str]) -> bool:
@@ -332,6 +521,28 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
             if officer_user:
                 assigned_officer_name = officer_user.name
 
+    # Resolve linked child duplicates (for parent tickets) or parent ticket (for child reports)
+    linked_duplicates = []
+    parent = None
+    if c.duplicate_of_complaint_id:
+        parent = db.query(Complaint).filter(Complaint.id == c.duplicate_of_complaint_id).first()
+    else:
+        linked_duplicates = db.query(Complaint).filter(Complaint.duplicate_of_complaint_id == c.id).all()
+
+    raw_images = list(c.images or [])
+    seen_img_urls = {img.image_url for img in raw_images}
+    if linked_duplicates:
+        for dup in linked_duplicates:
+            for d_img in (dup.images or []):
+                if d_img.image_url not in seen_img_urls:
+                    seen_img_urls.add(d_img.image_url)
+                    raw_images.append(d_img)
+    if parent:
+        for p_img in (parent.images or []):
+            if p_img.image_url not in seen_img_urls:
+                seen_img_urls.add(p_img.image_url)
+                raw_images.append(p_img)
+
     images_res = [
         {
             "id": img.id,
@@ -344,7 +555,7 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
             "perceptual_hash": getattr(img, "perceptual_hash", None),
             "created_at": img.created_at,
         }
-        for img in (c.images or [])
+        for img in raw_images
     ]
 
     history_res = [
@@ -376,9 +587,13 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
     image_verification_result = "Image matches complaint"
     if c.evidence_check:
         ev = c.evidence_check
-        is_mismatch = (getattr(ev, "semantic_match_status", "MATCH") == "MISMATCH" or 
-                       getattr(ev, "verification_decision", "VERIFIED") == "REJECTED")
-        image_verification_result = "Image does not match complaint" if is_mismatch else "Image matches complaint"
+        sem_st = getattr(ev, "semantic_match_status", "MATCH")
+        if sem_st == "MISMATCH" or getattr(ev, "verification_decision", "VERIFIED") == "REJECTED":
+            image_verification_result = "Image does not match complaint"
+        elif sem_st == "UNCERTAIN":
+            image_verification_result = "Image is ambiguous or unclear"
+        else:
+            image_verification_result = "Image matches complaint"
         evidence_res = {
             "verification_decision":    getattr(ev, "verification_decision", "VERIFIED") or "VERIFIED",
             "image_verification_result": image_verification_result,
@@ -420,7 +635,6 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
         is_duplicate = True
         parent_complaint_id = c.duplicate_of_complaint_id
         child_report_id = c.id
-        parent = getattr(c, "original_complaint", None) or db.query(Complaint).filter(Complaint.id == c.duplicate_of_complaint_id).first()
         if parent:
             parent_status = parent.status
             impact_count = parent.impact_count or 1
@@ -438,11 +652,7 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
         else:
             parent_status = c.status
     else:
-        child_count = len(c.duplicates) if (hasattr(c, "duplicates") and c.duplicates is not None) else (
-            db.query(func.count(Complaint.id)).filter(
-                Complaint.duplicate_of_complaint_id == c.id
-            ).scalar() or 0
-        )
+        child_count = len(linked_duplicates)
         impact_count = max(getattr(c, "impact_count", 1) or 1, child_count + 1)
 
     desc = c.description
@@ -453,6 +663,15 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
         # Preserve original_description so the officer can view original citizen text on demand
         if not desc or is_untranslated_script(desc):
             desc = "Translation unavailable"
+
+    audio_url = c.audio_url
+    if not audio_url and linked_duplicates:
+        for dup in linked_duplicates:
+            if dup.audio_url:
+                audio_url = dup.audio_url
+                break
+    elif not audio_url and parent and parent.audio_url:
+        audio_url = parent.audio_url
 
     return {
         "id":                       c.id,
@@ -466,7 +685,7 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
         "original_description":     orig_desc,
         "language":                 c.language,
         "detected_language":        c.detected_language,
-        "audio_url":                c.audio_url,
+        "audio_url":                audio_url,
         "location_latitude":        c.location_latitude,
         "location_longitude":       c.location_longitude,
         "location_address":         c.location_address,
@@ -664,17 +883,62 @@ def raise_complaint(
         web_url = f"/static/uploads/{unique_filename}"
         image_path = file_path
 
+    effective_cat_name = category.name if category else predicted_cat_name
     from datetime import datetime
     evidence_data = compute_evidence_trust(
         live_lat=location_latitude,
         live_lon=location_longitude,
         image_path=image_path,
-        category_name=predicted_cat_name,
+        category_name=effective_cat_name,
         submission_timestamp=datetime.utcnow(),
         gps_accuracy=gps_accuracy,
         db=db,
         complaint_description=translated_desc,
+        original_filename=file.filename if file else None,
     )
+
+    # ── 3.6 Enforce Image-Text Matching Gate (Reject Mismatched Evidence) ───────
+    if image_path:
+        sem_status = evidence_data.get("semantic_match_status")
+        is_indoor = (
+            evidence_data.get("image_category") == "Indoor Device / Screen" or
+            evidence_data.get("quality_check") == "INDOOR_DEVICE"
+        )
+        if sem_status == "MISMATCH" or is_indoor:
+            # Clean up the temporarily uploaded evidence file
+            if file_path and os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+
+            # Extract specific semantic rejection reason
+            reasons = clean_gate_reasons(evidence_data.get("gate_reasons"))
+            specific_reason = None
+            for r in reasons:
+                if "Semantic Mismatch" not in r:
+                    specific_reason = r
+                    break
+            img_category = evidence_data.get("image_category")
+
+            if specific_reason:
+                err_detail = f"Evidence verification failed: {specific_reason}. Please upload a photo that matches your complaint."
+            elif img_category:
+                err_detail = (
+                    f"Evidence verification failed: Uploaded image does not match the complaint description. "
+                    f"The image depicts '{img_category}', but the complaint describes '{effective_cat_name}'. "
+                    f"Please upload a photo depicting the reported civic issue."
+                )
+            else:
+                err_detail = (
+                    f"Evidence verification failed: Uploaded image does not match the complaint description "
+                    f"('{effective_cat_name}'). Please upload valid civic hazard evidence."
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=err_detail
+            )
 
     # ── 4. Duplicate Detection (Enhanced with Multimodal Verification) ─────────
     # Check for cross-department conflict between text routing and image evidence
