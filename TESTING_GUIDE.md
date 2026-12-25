@@ -1,4 +1,7 @@
 # 🧪 Karnataka AI-Powered Civic Grievance Platform
+
+> **Note (December 2026):** Parts of this document describe earlier versions (Hugging Face Qwen, OpenCV, PyTorch, Random Forest models). [README.md](README.md) and [DEPLOYMENT.md](DEPLOYMENT.md) describe how the app works now.
+
 ### *Complete End-to-End Testing Manual & Role-by-Role Verification Guide*
 
 ---

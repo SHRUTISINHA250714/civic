@@ -1,6 +1,24 @@
 # CivicAI Karnataka – Smart Civic Grievance Redressal System
 
-An AI-powered multimodal civic grievance management platform built specifically for the State of Karnataka (Bengaluru). The system enables citizens to report complaints via text, native scripts (Kannada / Hinglish / English), voice, and geotagged imagery. It uses computer vision (Ultralytics YOLO11 with `CivicAI_YOLO11n_best.pt`), OpenCV quality diagnostics, multimodal hard-gate evidence verification with two-sided image–text validation, NLP multilingual embeddings, multi-factor duplicate detection, and dynamic routing to assign tickets to the correct state civic authority and track resolution through SLA enforcement.
+An AI-powered multimodal civic grievance management platform built specifically for the State of Karnataka (Bengaluru). The system enables citizens to report complaints via text, native scripts (Kannada / Hinglish / English), voice, and geotagged imagery. It uses hosted vision, text and speech models (Groq, with Gemini as a backup), a custom YOLO11 hazard model run with ONNX Runtime, multimodal hard-gate evidence verification with two-sided image–text validation, NLP multilingual embeddings, multi-factor duplicate detection, and dynamic routing to assign tickets to the correct state civic authority and track resolution through SLA enforcement.
+
+---
+
+## 🏗️ How It Runs
+
+```
+Browser ── Next.js website (Vercel) ── FastAPI (Vercel, cle1) ── Neon Postgres (us-east-2)
+                                          │                       complaints, users, photos, recordings
+                                          ├─ Groq     text, photo checks, speech to text
+                                          ├─ Gemini   backup for the same three
+                                          └─ ONNX     built-in sentence and hazard models, last resort
+```
+
+* Setup steps for hosting are in [DEPLOYMENT.md](DEPLOYMENT.md).
+* **Lists are paged** and carry only what a card shows; the full complaint loads when it is opened.
+* **Duplicate checks** compare stored sentence embeddings instead of recomputing them.
+* **PyTorch, Ultralytics and Scikit-Learn are no longer needed** to run the app. The models were converted to ONNX.
+* Photos lose their embedded GPS and camera details once the evidence checks have read them.
 
 ---
 
@@ -21,7 +39,7 @@ The platform is wired to four core municipal and utility agencies:
 
 * **Multilingual NLP Pipeline & Kanglish Boundary Precision**: Automatic detection of Kannada, Kanglish, Hinglish, and English with automated English translation and zero-shot grievance classification. Uses strict word boundaries to preserve genuine English containing Indian location names (e.g. "MG Road", "Indiranagar", "Koramangala") without false transliteration.
 * **Deterministic Department Routing**: Rule-based precedence routing grievances accurately to the responsible Karnataka authority (potholes and road damage to BBMP `Potholes & Damaged Roads`, garbage and litter to BSWML, water and sewage to BWSSB, high-voltage power to BESCOM).
-* **YOLO11 & OpenCV Vision Analysis (CivicAI_YOLO11n_best.pt)**: Custom-trained civic hazard detection identifying 9 municipal classes (`pothole`, `garbage`, `fallen_tree`, `streetlight`, `water_leak`, `road_crack`, `damaged_road_sign`, `graffiti`, `damaged_electrical_pole`) along with OpenCV quality diagnostics (evaluating blurriness via Laplacian variance, exposure levels, and resolution).
+* **YOLO11 Hazard Detection (`civic_yolo11n.onnx`)**: Custom-trained civic hazard detection identifying 9 municipal classes (`pothole`, `garbage`, `fallen_tree`, `streetlight`, `water_leak`, `road_crack`, `damaged_road_sign`, `graffiti`, `damaged_electrical_pole`) along with photo quality diagnostics (evaluating blurriness via Laplacian variance, exposure levels, and resolution).
 * **4-Gate Evidence Verification Engine**: Multi-gate validation preventing fraudulent submissions:
   1. *Geo*: Live device GPS cross-referenced against EXIF GPS coordinates ($\le 500\text{m}$ match, $\ge 5000\text{m}$ severe mismatch) with device accuracy radius.
   2. *Timestamp Freshness*: Rejects future timestamps ($> 10\text{m}$) and flags stale photos ($> 72\text{h}$).
@@ -34,11 +52,21 @@ The platform is wired to four core municipal and utility agencies:
 * **Citizen Proof Verification & Instant UI Sync**: Citizens inspect officer resolution proof photos to approve closure (with 1–5 star ratings) or trigger automated re-dispatch, with immediate local state synchronization hiding the verification prompt once completed.
 * **High-Performance Citizen Dashboard**: Decoupled complaint loading from nearby geo-queries combined with backend SQLAlchemy eager loading (`joinedload` / `selectinload`), eliminating N+1 queries.
 * **Security & Session Persistence**: Interactive password visibility toggles (`Eye`/`EyeOff`) and dual-storage fallback (`tokenStorage.ensureSession`) preventing logout drops on page refreshes.
-* **Phase 16 Predictive Analytics**: Random Forest machine learning models trained on historical Janahita datasets for 14-day grievance intake forecasting and SLA breach risk scoring.
+* **Voice Complaints**: A recording is turned into text the citizen can correct before submitting. Officers can still play the original.
+* **Planning & Forecasts**: Expected complaint volume, wards to watch and the risk of delay, calculated from the historical grievance records.
 
 ---
 
 ## 🔄 Recent Updates & Changelog
+
+### December 2026 — Speed, Free Hosting & Redesign
+1. **Faster loading**: paged lists, grouped dashboard queries, new database indexes and stored embeddings.
+2. **AI providers**: Groq with Gemini as a backup replaces the Hugging Face Qwen integration described in the October entries. `VISION_PROVIDER` and `HF_TOKEN` are no longer used.
+3. **Speech to text** for voice complaints.
+4. **Possible duplicates ask the citizen** whether it is the same problem, instead of only linking near-certain matches.
+5. **New interface** for citizens, officers and administrators, on desktop and mobile.
+6. **Access rules**: complaints are visible only to those involved, public registration creates citizens only, and sign-in and AI requests are rate limited.
+7. **Alembic migrations** replace the `migrate_*.py` scripts.
 
 ### October 2026 — AI-Powered Vision Verification & Officer Audio/Proof Streaming
 1. **Hugging Face Qwen2.5-VL-3B-Instruct Integration**: Integrated multimodal complaint verification using Hugging Face Inference Provider router (`Qwen/Qwen2.5-VL-3B-Instruct`), supporting base64 encoding, structured prompt generation, and strict JSON verification outputs.
@@ -84,7 +112,7 @@ The platform is wired to four core municipal and utility agencies:
 
 ## 🔑 Default Test Accounts & Credentials
 
-All default test accounts are seeded via `python -m backend.app.seed`:
+All default test accounts are seeded via `python -m backend.app.seed`. **They are for local use: change these passwords before hosting the app** (see [DEPLOYMENT.md](DEPLOYMENT.md)).
 
 | Role | Name | Email | Password | Primary Dashboard |
 |---|---|---|---|---|
@@ -100,8 +128,8 @@ All default test accounts are seeded via `python -m backend.app.seed`:
 ## 🛠️ Prerequisites
 
 * **PostgreSQL**: Neon serverless cloud PostgreSQL database (recommended) or local PostgreSQL instance (v12+) running on `localhost:5432`.
-* **Python**: Version 3.8+ (recommended 3.10+).
-* **Node.js**: Node.js (v18+) and `npm`.
+* **Python**: Version 3.12.
+* **Node.js**: Node.js (v20.9+) and `npm`.
 
 ---
 
@@ -109,7 +137,7 @@ All default test accounts are seeded via `python -m backend.app.seed`:
 
 ### 1. Backend Setup (FastAPI)
 
-1. Configure your database connection string in `.env` (pointing to Neon serverless cloud PostgreSQL or local Postgres):
+1. Copy `.env.example` to `.env` and fill it in. Set `DATABASE_URL` (pointing to Neon serverless cloud PostgreSQL or local Postgres):
    ```env
    DATABASE_URL=postgresql://<user>:<password>@<neon-hostname>/civic_karnataka?sslmode=require
    ```
@@ -122,6 +150,9 @@ All default test accounts are seeded via `python -m backend.app.seed`:
 
    # Install dependencies
    pip install -r backend/requirements.txt
+
+   # Create or update the tables
+   python -m alembic -c backend/alembic.ini upgrade head
 
    # Seed database with the 4 Karnataka departments, wards, and officers
    python -m backend.app.seed
@@ -146,9 +177,13 @@ All default test accounts are seeded via `python -m backend.app.seed`:
 
 ## 🧪 Testing & Verification
 
-* **Interactive Manual Testing Guide**: Full 8-track walkthrough in [TESTING_GUIDE.md](file:///c:/Users/Lenovo/Desktop/CIVIC/TESTING_GUIDE.md).
-* **Complete System Documentation & Architecture**: [PROJECT_DOCUMENTATION.md](file:///c:/Users/Lenovo/Desktop/CIVIC/PROJECT_DOCUMENTATION.md).
-* **17-Phase Implementation Blueprint**: [phases.md](file:///c:/Users/Lenovo/Desktop/CIVIC/phases.md).
+* **API Tests** (use a separate test database, they create records):
+  ```powershell
+  python -m pytest backend/tests -q
+  ```
+* **Interactive Manual Testing Guide**: Full 8-track walkthrough in [TESTING_GUIDE.md](TESTING_GUIDE.md).
+* **Complete System Documentation & Architecture**: [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md).
+* **17-Phase Implementation Blueprint**: [phases.md](phases.md).
 * **AI-Powered Image-Text Verification & Enhancements Suite (All Tests)**:
   ```powershell
   python backend/test_all_enhancements.py
@@ -193,5 +228,6 @@ All default test accounts are seeded via `python -m backend.app.seed`:
     python3 -m venv venv
     source venv/bin/activate
     pip install -r backend/requirements.txt
+    python -m alembic -c backend/alembic.ini upgrade head
     python -m backend.app.seed
     uvicorn backend.app.main:app --reload

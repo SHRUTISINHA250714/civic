@@ -1,4 +1,7 @@
 # 🏛️ Karnataka AI-Powered Civic Grievance Intelligence Platform
+
+> **Note (December 2026):** Parts of this document describe earlier versions (Hugging Face Qwen, OpenCV, PyTorch, Random Forest models). [README.md](README.md) and [DEPLOYMENT.md](DEPLOYMENT.md) describe how the app works now.
+
 ### *Comprehensive System Architecture, Technical Specification & Phase-by-Phase Reference Guide*
 
 ---
@@ -99,9 +102,8 @@ The platform empowers citizens to report civic grievances using **multilingual n
              ▼
    GIS ANALYTICS & PHASE 16 PREDICTIVE ML SUITE
   • Interactive Spatial Hotspot Maps & Density Clustering
-  • SLA Breach Risk Predictor (RandomForestClassifier - 84.4% Accuracy, 0.922 ROC-AUC)
-  • Resolution Duration Estimator (RandomForestRegressor - MAE ±12.75h)
-  • Spatial Hotspot Forecaster (8 Bengaluru Zones + Monsoon Multipliers)
+  • Delay Risk by Kind of Complaint and Ward (historical records)
+  • Wards to Watch
   • 14-Day Grievance Intake Time-Series Forecasting
 ```
 
@@ -116,15 +118,15 @@ The platform empowers citizens to report civic grievances using **multilingual n
 | **Styling & UI Design** | **Tailwind CSS + Lucide React** | Sleek glassmorphic aesthetics, dark/light theme switching, responsive micro-animations. |
 | **Mapping & GIS Client** | **Leaflet + React-Leaflet** | Interactive geospatial mapping, ward boundaries, live coordinate pin selection. |
 | **Backend API Engine** | **FastAPI (ASGI)** | High-throughput asynchronous REST API with automatic OpenAPI/Swagger documentation. |
-| **Primary Database** | **Neon Serverless Cloud PostgreSQL** | Serverless cloud PostgreSQL with SSL enforcement (`sslmode=require`), connection pooling (`pool_pre_ping=True`, `pool_recycle=300`, `pool_size=10`, `max_overflow=20`), and 3-attempt cold-start startup retry logic. Local PostgreSQL retained as developer fallback. |
+| **Primary Database** | **Neon Serverless Cloud PostgreSQL** | Serverless cloud PostgreSQL with SSL enforcement (`sslmode=require`), connection pooling, and 3-attempt cold-start startup retry logic. Local PostgreSQL retained as developer fallback. |
 | **ORM & Migrations** | **SQLAlchemy 2.0 + Alembic** | Pythonic ORM with relationship cascading and schema migration management. |
 | **Authentication & Security** | **JWT (JSON Web Tokens) + Bcrypt** | Role-Based Access Control (`Citizen`, `Officer`, `Admin`) with encrypted password hashing. |
-| **Natural Language Processing** | **PyTorch + HuggingFace SentenceTransformers (`all-MiniLM-L6-v2`)** | 384-dimensional dense semantic text embeddings for classification and duplicate search. |
+| **Natural Language Processing** | **all-MiniLM-L6-v2 on ONNX Runtime** | 384-dimensional text embeddings for classification and duplicate search, stored with each complaint. |
 | **Multilingual Engine** | **2-Tier Translation Pipeline (Google Translate + Kanglish Guard + Longest-Match Local Dictionary)** | High-precision language detection, Kanglish/Hinglish bypass prevention, and multi-word phrase fallback normalizer. |
-| **Computer Vision & Hazard Detection** | **Ultralytics YOLO11 (`CivicAI_YOLO11n_best.pt`) + OpenCV + Pillow** | Custom municipal hazard detection (potholes, garbage, fallen trees, streetlights, water leaks, road cracks, signs, graffiti, poles) + Laplacian variance blur & exposure diagnostics. |
-| **Multimodal Vision Verification (VLM)** | **Hugging Face Qwen2.5-VL (`Qwen/Qwen2.5-VL-3B-Instruct`) & Google Gemini Vision** | Advanced vision-language models for image-text complaint verification, structured output (`MATCH`/`MISMATCH`/`UNCERTAIN`), and pre-submission validation. Configurable via `VISION_PROVIDER="both"`. |
-| **Machine Learning Engine** | **Scikit-Learn (RandomForest) + Joblib + NumPy + Pandas** | Predictive intelligence, SLA breach classification (84.4% acc, 0.922 AUC), duration regression, and spatial forecasting. |
-| **Server & Deployment** | **Uvicorn ASGI Server + Node.js Engine** | Production-grade server environment with asynchronous request handling. |
+| **Computer Vision & Hazard Detection** | **Custom YOLO11 (`civic_yolo11n.onnx`) on ONNX Runtime + Pillow** | Detection of 9 municipal hazards, plus blur and exposure checks. Used when no hosted vision model answers. |
+| **Hosted AI** | **Groq, with Google Gemini as a backup** | Photo-to-complaint verification (`MATCH`/`MISMATCH`/`UNCERTAIN`), translation and speech to text (Whisper). Keys are optional. |
+| **Planning & Forecasts** | **Precomputed summary (`grievance_history.json`)** | Expected volume and delay risk from historical records, rebuilt with `backend/scripts/build_history.py`. |
+| **Server & Deployment** | **Vercel (website and API) + Neon** | See [DEPLOYMENT.md](DEPLOYMENT.md). |
 
 ---
 
@@ -480,7 +482,7 @@ Final Ticket Resolution:
 
 ### Complaints Engine (`/api/v1/complaints`)
 * `POST /api/v1/complaints` — Submit multimodal complaint (Form text, audio URL, image upload, live coordinates, GPS accuracy radius). Executes image upload and evidence verification *before* duplicate evaluation to reject mismatched evidence from duplicate linking.
-* `POST /api/v1/complaints/verify-evidence` — Pre-submission AI multimodal verification (Description + Image file). Invokes Qwen2.5-VL / Gemini Vision with local hazard fallback to return structured validation (`verdict`: `MATCH`, `MISMATCH`, or `UNCERTAIN`, detected municipal defect, confidence score, and explanation).
+* `POST /api/v1/complaints/verify-evidence` — Pre-submission AI multimodal verification (Description + Image file). Invokes Groq / Gemini vision with local hazard fallback to return structured validation (`verdict`: `MATCH`, `MISMATCH`, or `UNCERTAIN`, detected municipal defect, confidence score, and explanation).
 * `GET /api/v1/complaints/media-stream/{filename:path}` — High-performance audio/image media streaming endpoint supporting standard HTTP `Range` headers (`206 Partial Content`). Enables smooth voice note scrubbing and instant playback on officer and citizen dashboards.
 * `GET /api/v1/complaints` — High-performance complaint retrieval with SQLAlchemy eager loading (`joinedload` and `selectinload`), eliminating N+1 bottlenecks. Returns `image_verification_result`, `sla_duration_str`, `time_remaining_str`, `resolution_sla_status`, and `is_breached`. (Role-filtered: Citizen sees own, Officer sees assigned queue, Admin sees all).
 * `GET /api/v1/complaints/{id}` — Get full complaint details with AI inference, dual original/translated text, separated citizen reporting vs officer repair verification images, SLA status, and status history.
@@ -528,37 +530,29 @@ Final Ticket Resolution:
 * Neon Serverless Cloud PostgreSQL (or local PostgreSQL 14+ instance)
 
 ### 1. Database Configuration (.env)
-Configure your connection string in `backend/.env` (and root `.env`):
+Copy `.env.example` to `.env` in the repository root and fill it in:
 ```env
 # Neon Serverless Cloud PostgreSQL
 DATABASE_URL=postgresql://user:password@ep-domain.neon.tech/neondb?sslmode=require
 
-# JWT Secret Key
-SECRET_KEY=karnataka_civic_grievance_management_ai_secret_key_2026
+# At least 32 random characters when hosted
+SECRET_KEY=
 
-# AI Models & Vision Providers
-SENTENCE_TRANSFORMER_MODEL=all-MiniLM-L6-v2
-YOLO_MODEL=CivicAI_YOLO11n_best.pt
-
-# Multimodal Vision Verification ("both", "qwen", or "gemini")
-VISION_PROVIDER=both
-HF_TOKEN=your_huggingface_api_token
-HUGGINGFACE_API_KEY=your_huggingface_api_token
-HUGGINGFACE_VISION_MODEL=Qwen/Qwen2.5-VL-3B-Instruct
-GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=models/gemini-2.5-flash
+# Optional, both free
+GROQ_API_KEY=
+GEMINI_API_KEY=
 ```
 
 ### 2. Backend Setup
 ```powershell
-# Navigate to backend directory
-cd backend
-
-# Activate Virtual Environment
-.\venv\Scripts\activate
+# From the repository root, activate the virtual environment
+.\backend\venv\Scripts\activate
 
 # Install Dependencies
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
+
+# Create or update the tables
+python -m alembic -c backend/alembic.ini upgrade head
 
 # Seed Database (Initializes tables, 4 Karnataka authorities, 47 categories, test users)
 python -m backend.app.seed

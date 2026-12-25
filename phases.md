@@ -1,5 +1,7 @@
 # 🌳 CivicAI Karnataka — Project Phases Architecture & Execution Flowcharts
 
+> **Note (December 2026):** Parts of this document describe earlier versions (Hugging Face Qwen, OpenCV, PyTorch, Random Forest models). [README.md](README.md) and [DEPLOYMENT.md](DEPLOYMENT.md) describe how the app works now.
+
 This document decomposes the complete **Karnataka AI-Powered Civic Grievance Platform** into **17 sequential and modular phases**. It provides:
 1. **Master Project Phases Tree Flowchart** illustrating inter-phase relationships and data flow.
 2. **Individual Phase Deep Dives**, each featuring a **dedicated internal logic flowchart**, **how it works (short operational description)**, **key files & technologies**, and **inputs/outputs**.
