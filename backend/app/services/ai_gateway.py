@@ -168,6 +168,16 @@ AUDIO_TYPES = {
 }
 
 
+# What people here speak. Anything else detected means Whisper was guessing.
+SPEECH_LANGUAGES = {"kannada", "english", "hindi", "urdu", "tamil", "telugu", "malayalam", "marathi"}
+
+
+def _is_speech(segment: dict) -> bool:
+    """Whisper writes words even for silence, but its own scores show that it was guessing."""
+    confidence = segment.get("avg_logprob", 0)
+    return confidence > -1.0 and not (segment.get("no_speech_prob", 0) > 0.4 and confidence < -0.4)
+
+
 def transcribe(path: str, timeout: float = 25.0) -> Optional[Result]:
     """
     Speech to text in the language spoken (Kannada, Hindi, English or a mix).
@@ -178,6 +188,8 @@ def transcribe(path: str, timeout: float = 25.0) -> Optional[Result]:
     with open(path, "rb") as handle:
         audio = handle.read()
 
+    unclear: List[bool] = []
+
     def groq() -> str:
         data = _check(requests.post(
             f"{GROQ_URL}/audio/transcriptions",
@@ -185,15 +197,15 @@ def transcribe(path: str, timeout: float = 25.0) -> Optional[Result]:
             files={"file": (f"voice{ext if ext in AUDIO_TYPES else '.webm'}", audio, mime)},
             data={
                 "model": settings.GROQ_SPEECH_MODEL, "response_format": "verbose_json", "temperature": "0",
-                "prompt": "A Bengaluru resident reports a civic problem in Kannada, Hindi or English.",
+                # No "prompt": it makes Whisper invent speech in silence, and translate Kannada wrongly.
             },
             timeout=timeout,
         ))
-        # Whisper invents words for silence, but also reports how likely each segment is to be silent.
-        segments = data.get("segments") or []
-        if segments and all(s.get("no_speech_prob", 0) > 0.6 for s in segments):
-            return "NO_SPEECH"
-        return data.get("text", "")
+        text = "".join(part.get("text", "") for part in data.get("segments") or [] if _is_speech(part)).strip()
+        if not text or str(data.get("language", "")).lower() not in SPEECH_LANGUAGES:
+            unclear.append(True)
+            raise ProviderError("no clear speech")  # lets Gemini listen as well
+        return text
 
     def gemini() -> str:
         # Asking about speech first matters: told what to expect, the model invents a complaint from silence.
@@ -212,6 +224,8 @@ def transcribe(path: str, timeout: float = 25.0) -> Optional[Result]:
         return str(data.get("transcript") or "") if data.get("speech") else "NO_SPEECH"
 
     result = _first_success("speech", [("groq", "GROQ_API_KEY", groq), ("gemini", "GEMINI_API_KEY", gemini)])
+    if result is None and unclear:
+        return Result("", "groq")
     if result and "NO_SPEECH" in result.text:
         return Result("", result.provider)
     return result
