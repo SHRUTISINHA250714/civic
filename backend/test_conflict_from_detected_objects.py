@@ -83,13 +83,17 @@ def test_conflict_detection_from_detected_objects():
         "has_civic_objects": True,
         "is_indoor_device": False
     }):
-        res1 = client.post("/api/v1/complaints", data={
+        form = {
             "description": water_desc,
             "language": "English",
             "location_latitude": base_lat,
             "location_longitude": base_lon,
             "location_address": "Koramangala 80ft Road, Bengaluru"
-        }, files={"file": ("pothole_photo.jpg", img_bytes_1, "image/jpeg")}, headers=headers)
+        }
+        photo = {"file": ("pothole_photo.jpg", img_bytes_1, "image/jpeg")}
+        refused = client.post("/api/v1/complaints", data=form, files=photo, headers=headers)
+        assert refused.status_code == 400, "A mismatch must be confirmed by the citizen first"
+        res1 = client.post("/api/v1/complaints", data={**form, "confirm_mismatch": "true"}, files=photo, headers=headers)
 
     assert res1.status_code == 201, f"Complaint submission failed: {res1.text}"
     c1_data = res1.json()

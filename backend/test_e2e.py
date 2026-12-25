@@ -7,7 +7,10 @@ import time
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-BASE_URL = "http://127.0.0.1:8000/api/v1"
+import os
+import time
+from test_helpers import get_test_image_bytes
+BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000/api/v1")
 
 def test_full_workflow():
     print("=" * 70)
@@ -34,17 +37,17 @@ def test_full_workflow():
     complaint_data = {
         "description": "Rasteyalli kachada thumbide mattu dodda gundi ide near Koramangala 5th block. Heavy traffic hazard!",
         "language": "Kannada",
+        "confirm_mismatch": "true",
         "location_latitude": test_lat,
         "location_longitude": test_lon,
         "location_address": "Koramangala 5th Block, Bengaluru, Karnataka"
     }
     
     # Create a small dummy image for testing upload
-    dummy_img_path = "test_evidence.jpg"
+    dummy_img_path = f"test_evidence_{os.getpid()}.jpg"
     with open(dummy_img_path, "wb") as f:
-        # Minimal JPEG header bytes
-        f.write(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xdb\x00C\x00\x08\x06\x06\x07\x06\x05\x08\x07\x07\x07\t\t\x08\n\x0c\x14\r\x0c\x0b\x0b\x0c\x19\x12\x13\x0f\x14\x1d\x1a\x1f\x1e\x1d\x1a\x1c\x1c $.\' \",#\x1c\x1c(7),01444\x1f\'9=82<.342\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xc4\x00\x1f\x00\x00\x01\x05\x01\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xbf\x00\xff\xd9')
-    
+        f.write(get_test_image_bytes(seed=int(time.time())))
+
     with open(dummy_img_path, "rb") as img_file:
         files = {"file": ("test_evidence.jpg", img_file, "image/jpeg")}
         raise_res = requests.post(
@@ -66,9 +69,9 @@ def test_full_workflow():
     
     # 3. Check Evidence Trust Score
     print("\n[Step 3] Verifying Multimodal Evidence Trust Score...")
-    ev_res = requests.get(f"{BASE_URL}/complaints/{complaint_id}/evidence", headers=citizen_headers)
+    ev_res = requests.get(f"{BASE_URL}/complaints/{complaint_id}", headers=citizen_headers)
     assert ev_res.status_code == 200, f"Get evidence failed: {ev_res.text}"
-    evidence = ev_res.json()
+    evidence = ev_res.json()["evidence_check"]
     print(f"✓ Evidence Trust Analysis:")
     print(f"  - Trust Score: {evidence['trust_score']}% ({evidence['trust_level']})")
     print(f"  - Live GPS provided: {evidence['live_gps_provided']}")
@@ -216,11 +219,8 @@ def test_full_workflow():
     pred_res = requests.get(f"{BASE_URL}/predictive/overview", headers=admin_headers)
     assert pred_res.status_code == 200, f"Predictive overview failed: {pred_res.text}"
     pred_data = pred_res.json()
-    print("✓ Predictive Overview retrieved:")
-    print(f"  - Model Accuracy: {pred_data['model_metadata'].get('sla_classifier_accuracy')}% (ROC-AUC: {pred_data['model_metadata'].get('sla_classifier_auc')})")
-    print(f"  - Resolution Time MAE: ±{pred_data['model_metadata'].get('resolution_mae_hours')} hrs")
-    print(f"  - Highest Risk Zone: {pred_data['early_warning_kpis'].get('highest_risk_zone')} (Score: {pred_data['early_warning_kpis'].get('highest_risk_zone_score')})")
-    print(f"  - 14-Day Projected Grievances: {pred_data['early_warning_kpis'].get('projected_14d_volume')}")
+    assert len(pred_data["forecast"]) == 14 and pred_data["wards"]
+    print(f"✓ Forecast: {pred_data['forecast_total']} complaints in 14 days (typical error {pred_data['volume_check']['error_pct']}%)")
 
     # Test ML Real-time Estimate API
     est_res = requests.post(f"{BASE_URL}/predictive/estimate", json={
@@ -231,23 +231,8 @@ def test_full_workflow():
     }, headers=admin_headers)
     assert est_res.status_code == 200, f"Predictive estimate failed: {est_res.text}"
     est_data = est_res.json()
-    print("✓ ML Risk & Time Estimator:")
-    print(f"  - Predicted Breach Risk: {est_data['sla_breach_probability_pct']}% ({est_data['risk_level']})")
-    print(f"  - Estimated Resolution Time: {est_data['estimated_resolution_hours']} hours ({est_data['estimated_resolution_days']} days)")
-
-    # Test Hotspot Forecasts API
-    hot_res = requests.get(f"{BASE_URL}/predictive/hotspots", headers=admin_headers)
-    assert hot_res.status_code == 200, f"Hotspots failed: {hot_res.text}"
-    hot_data = hot_res.json()
-    print(f"✓ Hotspot Wards Forecast retrieved: {len(hot_data)} wards analyzed.")
-    assert len(hot_data) > 0
-
-    # Test Time-Series Daily Forecast API
-    fc_res = requests.get(f"{BASE_URL}/predictive/forecast?days=14", headers=admin_headers)
-    assert fc_res.status_code == 200, f"Forecast failed: {fc_res.text}"
-    fc_data = fc_res.json()
-    print(f"✓ 14-Day Forecast Projections retrieved: {len(fc_data['forecast_14d'])} days projected.")
-    assert len(fc_data['forecast_14d']) == 14
+    assert est_data["ward"] and est_data["sla_target_hours"] == 48
+    print(f"✓ Delay risk: {est_data['long_delay_pct']}% ({est_data['risk_level']})")
 
     # Clean up test image
     if os.path.exists(dummy_img_path):

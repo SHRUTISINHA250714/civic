@@ -180,7 +180,7 @@ def test_sla_summary_enhancements():
     )
     sla_br = get_sla_summary(c_breached)
     assert sla_br["is_breached"] is True
-    assert "Breached" in sla_br["time_remaining_str"]
+    assert "overdue" in sla_br["time_remaining_str"]
     assert sla_br["resolution_sla_status"] == "SLA Breached"
     print(f"  ✓ Breached complaint: {sla_br['time_remaining_str']}, status='{sla_br['resolution_sla_status']}', is_breached={sla_br['is_breached']}")
 

@@ -1,5 +1,5 @@
-from pydantic import BaseModel, EmailStr
-from typing import Optional, List
+from pydantic import BaseModel, EmailStr, Field
+from typing import Optional
 from datetime import datetime
 
 class RoleBase(BaseModel):
@@ -16,9 +16,8 @@ class UserBase(BaseModel):
     phone: Optional[str] = None
 
 class UserCreate(UserBase):
-    password: str
-    role_name: str  # Citizen, Officer, Admin
-    department_id: Optional[int] = None  # Required if role is Officer
+    password: str = Field(min_length=8, max_length=72)  # bcrypt ignores anything past 72 bytes
+    role_name: str = "Citizen"
 
 class UserLogin(BaseModel):
     email: EmailStr
@@ -27,7 +26,7 @@ class UserLogin(BaseModel):
 class ProfileEdit(BaseModel):
     name: Optional[str] = None
     phone: Optional[str] = None
-    password: Optional[str] = None
+    password: Optional[str] = Field(None, min_length=8, max_length=72)
 
 class UserResponse(UserBase):
     id: int
@@ -51,6 +50,10 @@ class TokenData(BaseModel):
     email: Optional[str] = None
     role: Optional[str] = None
     user_id: Optional[int] = None
+
+class OfficerCreate(UserBase):
+    password: str = Field(min_length=8, max_length=72)
+    department_id: int
 
 class OfficerResponse(BaseModel):
     id: int

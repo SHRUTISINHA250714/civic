@@ -1,23 +1,25 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from typing import List
 
 from backend.app.core.database import get_db
 from backend.app.models.user import User
 from backend.app.models.complaint import Notification
-from backend.app.schemas.complaint import NotificationResponse
+from backend.app.schemas.complaint import NotificationListResponse
 from backend.app.routers.deps import get_current_active_user
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
-@router.get("", response_model=List[NotificationResponse])
+@router.get("", response_model=NotificationListResponse)
 def get_my_notifications(
+    limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    return db.query(Notification).filter(
-        Notification.user_id == current_user.id
-    ).order_by(Notification.created_at.desc()).all()
+    mine = db.query(Notification).filter(Notification.user_id == current_user.id)
+    return {
+        "items": mine.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit).all(),
+        "unread": mine.filter(Notification.is_read.is_(False)).count(),
+    }
 
 @router.put("/{id}/read")
 def mark_notification_as_read(

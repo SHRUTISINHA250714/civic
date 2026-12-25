@@ -1,0 +1,17 @@
+# Only the API is deployed from this folder; the website is a separate project in frontend/.
+/dataset
+/static
+/backups
+/.benchmarks
+/.vscode
+/backend/venv
+/backend/static
+/backend/tests
+/backend/test_*.py
+/backend/app/services/qwen_vision.py
+/backend/app/ml_models/*.joblib
+*.pt
+*.csv
+.env
+.env.*
+__pycache__

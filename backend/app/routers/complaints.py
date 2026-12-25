@@ -1,39 +1,36 @@
-import os
-import re
-import io
-import uuid
-import shutil
 import json
+import re
 from datetime import datetime
-from typing import List, Optional, Tuple, Dict, Set
-from PIL import Image
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, Request
-from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy.orm import Session, joinedload, selectinload
-from sqlalchemy import func
+from math import cos, radians
+from typing import Dict, List, Optional, Set, Tuple
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from sqlalchemy import case, func, or_
+from sqlalchemy.orm import Session, joinedload, load_only, selectinload
+
 from backend.app.core.database import get_db
-from backend.app.core.config import settings
-from backend.app.models.user import User, Officer
-from backend.app.models.department import Department
 from backend.app.models.complaint import (
-    Complaint, ComplaintCategory, ComplaintImage,
-    ComplaintStatusHistory, AIPrediction, DuplicateComplaintMapping,
-    Notification, ComplaintEvidenceCheck
+    AIPrediction, Complaint, ComplaintCategory, ComplaintEvidenceCheck, ComplaintImage,
+    ComplaintStatusHistory, DuplicateComplaintMapping, Notification,
 )
-from backend.app.schemas.complaint import (
-    ComplaintResponse, DuplicateWarningResponse, ComplaintStatusUpdate,
-    CitizenVerifyResolutionRequest, EvidenceCheckResponse
-)
+from backend.app.models.department import Department
+from backend.app.models.user import Officer, User
 from backend.app.routers.deps import get_current_active_user, get_current_citizen, get_current_officer
-from backend.app.services import (
-    translate_text, classify_complaint, classify_complaint_structured, predict_priority,
-    verify_image, get_detected_objects, transcribe_audio,
-    check_duplicate_complaint, assign_officer_to_complaint,
-    compute_evidence_trust, compute_sla_deadline, compute_response_sla_deadline,
-    compute_resolution_sla_deadline, get_sla_summary, verify_resolution_evidence,
-    format_manual_review_remark, clean_gate_reasons
+from backend.app.schemas.complaint import (
+    CitizenVerifyResolutionRequest, ComplaintListResponse, ComplaintResponse, ComplaintStatusUpdate,
+    DuplicateWarningResponse, NearbyComplaint,
 )
-from backend.app.services.duplicate import haversine_distance
+from backend.app.services import (
+    assign_officer_to_complaint, check_duplicate_complaint, classify_complaint, classify_complaint_structured,
+    clean_gate_reasons, compute_evidence_trust, compute_resolution_sla_deadline, compute_response_sla_deadline,
+    format_manual_review_remark, get_sla_summary, predict_priority, storage, transcribe_audio, translate_text,
+    verify_resolution_evidence,
+)
+from backend.app.services.duplicate import ASK_CITIZEN_ABOVE, haversine_distance, store_embedding
+from backend.app.services.limits import client_ip, rate_limit
+
+OPEN_STATUSES = ["Registered", "Accepted", "In Progress", "Reopened"]
+ALL_STATUSES = OPEN_STATUSES + ["Resolved", "Closed"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Cross-Department Evidence Conflict Detection
@@ -203,7 +200,7 @@ router = APIRouter(prefix="/complaints", tags=["Complaints"])
 # GET /complaints/departments-categories — List the 4 departments & their categories
 # ─────────────────────────────────────────────────────────────────────────────
 @router.get("/departments-categories")
-def get_departments_and_categories(db: Session = Depends(get_db)):
+def get_departments_and_categories(response: Response, db: Session = Depends(get_db)):
     """Returns the 4 Karnataka Civic Authorities (BBMP, BESCOM, BWSSB, BSWML) and their active categories."""
     dept_order = ["BBMP", "BESCOM", "BWSSB", "BSWML"]
     dept_domains = {
@@ -213,35 +210,24 @@ def get_departments_and_categories(db: Session = Depends(get_db)):
         "BSWML": "Solid Waste Management & Sanitation (BSWML)",
     }
     
-    all_depts = db.query(Department).all()
-    # Filter to only the 4 valid departments
-    valid_depts = [d for d in all_depts if d.code in dept_domains]
-    # Sort in canonical order
-    valid_depts.sort(key=lambda d: dept_order.index(d.code) if d.code in dept_order else 99)
-    
-    result = []
-    for d in valid_depts:
-        categories = (
-            db.query(ComplaintCategory)
-            .filter(ComplaintCategory.department_id == d.id, ComplaintCategory.is_active == True)
-            .order_by(ComplaintCategory.name)
-            .all()
-        )
-        result.append({
+    departments = db.query(Department).options(selectinload(Department.categories)).filter(
+        Department.code.in_(dept_order)
+    ).all()
+    departments.sort(key=lambda d: dept_order.index(d.code))
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return [
+        {
             "id": d.id,
             "name": d.name,
             "code": d.code,
-            "domain": dept_domains.get(d.code, "Civic Services"),
+            "domain": dept_domains[d.code],
             "categories": [
-                {
-                    "id": cat.id,
-                    "name": cat.name,
-                    "default_priority": cat.default_priority,
-                }
-                for cat in categories
-            ]
-        })
-    return result
+                {"id": c.id, "name": c.name, "default_priority": c.default_priority}
+                for c in sorted(d.categories, key=lambda c: c.name) if c.is_active
+            ],
+        }
+        for d in departments
+    ]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -249,6 +235,7 @@ def get_departments_and_categories(db: Session = Depends(get_db)):
 # ─────────────────────────────────────────────────────────────────────────────
 @router.post("/preview-ai")
 def preview_complaint_ai(
+    request: Request,
     description: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
@@ -275,7 +262,8 @@ def preview_complaint_ai(
             "confidence": 0.50
         }
 
-    translated_desc, detected_lang, _ = translate_text(description)
+    rate_limit(db, f"preview:{client_ip(request)}", limit=150, seconds=3600)
+    translated_desc, detected_lang, _ = translate_text(description[:4000])
     structured_ai = classify_complaint_structured(translated_desc)
     pred_cat_name = structured_ai.get("category_name") or structured_ai.get("predicted_category_name", "Others")
     predicted_priority, prio_conf = predict_priority(translated_desc, pred_cat_name)
@@ -321,15 +309,9 @@ def verify_complaint_evidence(
     Validates uploaded image against complaint description and category prior to full submission.
     Returns validation status, semantic match status, inferred image category, and mismatch reason.
     """
-    file_ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
-    temp_filename = f"verify_{uuid.uuid4()}{file_ext}"
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    temp_path = os.path.join(settings.UPLOAD_DIR, temp_filename)
-
+    rate_limit(db, f"verify:{current_user.id}", limit=40, seconds=3600)
+    temp_path = storage.receive(file, "image", prefix="verify_")
     try:
-        with open(temp_path, "wb") as buf:
-            shutil.copyfileobj(file.file, buf)
-
         desc = (description or "").strip()
         translated_desc, _, _ = translate_text(desc) if desc else ("", "en", 0.0)
 
@@ -343,7 +325,6 @@ def verify_complaint_evidence(
             if pred_cat:
                 effective_cat = pred_cat
 
-        from datetime import datetime
         evidence_res = compute_evidence_trust(
             live_lat=12.9716,
             live_lon=77.5946,
@@ -403,97 +384,62 @@ def verify_complaint_evidence(
             "mismatch_message": mismatch_message,
             "details": evidence_res.get("verification_details"),
             "gate_reasons": reasons,
-            "provider": getattr(settings, "VISION_PROVIDER", "both"),
         }
     finally:
-        if os.path.exists(temp_path):
-            try:
-                os.remove(temp_path)
-            except Exception:
-                pass
+        storage.discard(temp_path)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# POST /complaints/transcribe — speech to text, so the citizen can check it before sending
+# ─────────────────────────────────────────────────────────────────────────────
+@router.post("/transcribe")
+def transcribe_recording(
+    audio_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_citizen),
+):
+    rate_limit(db, f"speech:{current_user.id}", limit=20, seconds=3600)
+    path = storage.receive(audio_file, "audio", prefix="speech_")
+    try:
+        text, outcome = transcribe_audio(path)
+    finally:
+        storage.discard(path)
+    messages = {
+        "no_speech": "We could not hear any speech in that recording. Please try again closer to the microphone.",
+        "unavailable": "Speech-to-text is not available right now. Your recording will still be sent with the complaint.",
+    }
+    return {"text": text, "ok": bool(text), "message": messages.get(outcome)}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # GET /complaints/media-stream/{filename:path} — Robust audio/image stream with range headers
 # ─────────────────────────────────────────────────────────────────────────────
 @router.get("/media-stream/{filename:path}")
-def stream_media(filename: str, request: Request):
+def stream_media(filename: str, request: Request, db: Session = Depends(get_db)):
     """
     Direct media streaming endpoint supporting byte-range requests and explicit audio/image MIME types.
     Ensures audio playback (.webm, .wav) and image loading work across all browsers with full Range (206) seeking support.
     """
-    clean_name = filename.replace("\\", "/").strip("/")
-    if clean_name.startswith("static/uploads/"):
-        clean_name = clean_name[len("static/uploads/"):]
-    elif clean_name.startswith("uploads/"):
-        clean_name = clean_name[len("uploads/"):]
-
-    file_path = os.path.join(settings.UPLOAD_DIR, clean_name)
-    if not os.path.exists(file_path):
-        alt_path = os.path.join(settings.ROOT_PROJECT_DIR, "static", clean_name)
-        if os.path.exists(alt_path):
-            file_path = alt_path
-        else:
-            raise HTTPException(status_code=404, detail="Media file not found")
-
-    ext = os.path.splitext(file_path)[1].lower()
-    media_types = {
-        ".webm": "audio/webm",
-        ".wav": "audio/wav",
-        ".ogg": "audio/ogg",
-        ".mp3": "audio/mpeg",
-        ".m4a": "audio/mp4",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".webp": "image/webp",
-    }
-    content_type = media_types.get(ext, "application/octet-stream")
-    file_size = os.path.getsize(file_path)
-
-    # Handle HTTP Byte-Range requests for seamless audio seeking and playback in HTML5 <audio>
-    range_header = request.headers.get("range")
-    if range_header:
-        range_match = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
-        if range_match:
-            start = int(range_match.group(1))
-            end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
-            start = max(0, min(start, file_size - 1))
-            end = min(end, file_size - 1)
-            chunk_length = end - start + 1
-
-            def iter_chunk():
-                with open(file_path, "rb") as f:
-                    f.seek(start)
-                    remaining = chunk_length
-                    while remaining > 0:
-                        chunk = f.read(min(remaining, 65536))
-                        if not chunk:
-                            break
-                        remaining -= len(chunk)
-                        yield chunk
-
-            resp_headers = {
-                "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(chunk_length),
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
-            }
-            return StreamingResponse(iter_chunk(), status_code=206, headers=resp_headers, media_type=content_type)
-
-    # Standard full response with Accept-Ranges declared
+    media = storage.read(db, filename)
+    if not media:
+        raise HTTPException(status_code=404, detail="Media file not found")
+    size = len(media.data)
     headers = {
         "Accept-Ranges": "bytes",
-        "Content-Length": str(file_size),
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+        # Names are random and files never change, so browsers and the CDN can keep them.
+        "Cache-Control": "public, max-age=31536000, s-maxage=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
     }
-    return FileResponse(file_path, media_type=content_type, headers=headers)
 
+    # Browsers ask for byte ranges when playing audio.
+    match = re.fullmatch(r"bytes=(\d+)-(\d*)", (request.headers.get("range") or "").strip())
+    if match and int(match.group(1)) < size:
+        start = int(match.group(1))
+        end = min(int(match.group(2)) if match.group(2) else size - 1, size - 1)
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return Response(media.data[start:end + 1], status_code=206, headers=headers, media_type=media.content_type)
+    return Response(media.data, headers=headers, media_type=media.content_type)
 
-
-import re
 
 def is_untranslated_script(text: Optional[str]) -> bool:
     if not text or not text.strip():
@@ -506,6 +452,18 @@ def is_untranslated_script(text: Optional[str]) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 # Helper: Serialise a Complaint ORM object to API response dict
 # ─────────────────────────────────────────────────────────────────────────────
+# Everything the detail view needs, loaded in a few queries.
+COMPLAINT_EAGER_OPTIONS = (
+    joinedload(Complaint.citizen),
+    joinedload(Complaint.category).joinedload(ComplaintCategory.department),
+    joinedload(Complaint.assigned_officer).joinedload(Officer.user),
+    selectinload(Complaint.images),
+    selectinload(Complaint.status_history).joinedload(ComplaintStatusHistory.changed_by_user),
+    joinedload(Complaint.ai_prediction).joinedload(AIPrediction.predicted_category),
+    joinedload(Complaint.evidence_check),
+)
+
+
 def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = None) -> dict:
     citizen_name    = c.citizen.name if c.citizen else "Citizen"
     category_name   = c.category.name if c.category else "Others"
@@ -527,7 +485,9 @@ def serialize_complaint(c: Complaint, db: Session, user_role: Optional[str] = No
     if c.duplicate_of_complaint_id:
         parent = db.query(Complaint).filter(Complaint.id == c.duplicate_of_complaint_id).first()
     else:
-        linked_duplicates = db.query(Complaint).filter(Complaint.duplicate_of_complaint_id == c.id).all()
+        linked_duplicates = db.query(Complaint).options(selectinload(Complaint.images)).filter(
+            Complaint.duplicate_of_complaint_id == c.id
+        ).all()
 
     raw_images = list(c.images or [])
     seen_img_urls = {img.image_url for img in raw_images}
@@ -731,19 +691,26 @@ def check_duplicate(
     longitude:     float = Form(...),
     description:   str   = Form(...),
     category_name: str   = Form(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
 ):
+    rate_limit(db, f"duplicate:{current_user.id}", limit=60, seconds=3600)
     category = db.query(ComplaintCategory).filter(ComplaintCategory.name == category_name).first()
     if not category:
         return {"is_duplicate": False, "duplicate_of_id": None, "similarity_score": 0.0,
                 "message": "Category not found."}
 
-    is_dup, dup_id, score = check_duplicate_complaint(
+    is_dup, dup_id, score, flag, details = check_duplicate_complaint(
         db, latitude, longitude, description, category.id,
-        distance_threshold_m=100.0, similarity_threshold=0.85
+        distance_threshold_m=100.0, similarity_threshold=0.85, return_details=True
     )
+    possible = flag == "INCONCLUSIVE_REVIEW" and details["desc_score"] >= ASK_CITIZEN_ABOVE
+    if possible:
+        dup_id = details["candidate_id"]
 
-    if is_dup and dup_id:
+    db.commit()  # keeps embeddings that were computed during the check
+
+    if (is_dup or possible) and dup_id:
         parent = db.query(Complaint).filter(Complaint.id == dup_id).first()
         parent_status = parent.status if parent else "In Progress"
         parent_category = parent.category.name if parent and parent.category else category_name
@@ -751,7 +718,8 @@ def check_duplicate(
         impact_count = (parent.impact_count or 1) if parent else 1
 
         return {
-            "is_duplicate": True,
+            "is_duplicate": is_dup,
+            "possible_duplicate": possible,
             "duplicate_of_id": dup_id,
             "parent_complaint_id": dup_id,
             "similarity_score": round(score, 4),
@@ -759,7 +727,8 @@ def check_duplicate(
             "parent_category": parent_category,
             "parent_location": parent_location,
             "impact_count": impact_count,
-            "message": f"This issue has already been reported nearby. Linked to Complaint #{dup_id}.",
+            "message": (f"This issue has already been reported nearby. Linked to Complaint #{dup_id}." if is_dup
+                        else f"Complaint #{dup_id} nearby looks similar. Is it the same issue?"),
         }
     return {
         "is_duplicate": False,
@@ -790,6 +759,9 @@ def raise_complaint(
     gps_accuracy:       Optional[float] = Form(None),
     file:               Optional[UploadFile] = File(None),
     audio_file:         Optional[UploadFile] = File(None),
+    audio_transcribed:  bool           = Form(False),
+    confirm_mismatch:   bool           = Form(False),
+    separate_issue:     bool           = Form(False),  # the citizen said it is not the similar one nearby
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_citizen)
 ):
@@ -800,33 +772,26 @@ def raise_complaint(
             detail="Evidence image is mandatory. Please capture or upload a photo of the civic issue."
         )
 
+    if not (-90 <= location_latitude <= 90 and -180 <= location_longitude <= 180):
+        raise HTTPException(status_code=400, detail="The location is not valid. Please pin it on the map.")
+    description = (description or "").strip()[:4000] or None
+    rate_limit(db, f"complaint:{current_user.id}", limit=20, seconds=3600)
+
     original_description = description
     audio_url: Optional[str] = None
     transcription_used = False
 
     # ── 0. Voice / Audio Transcription ────────────────────────────────────────
     if audio_file and audio_file.filename:
-        audio_ext = os.path.splitext(audio_file.filename or "audio.wav")[1] or ".wav"
-        audio_filename = f"audio_{uuid.uuid4()}{audio_ext}"
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-        audio_path = os.path.join(settings.UPLOAD_DIR, audio_filename)
-        with open(audio_path, "wb") as buf:
-            shutil.copyfileobj(audio_file.file, buf)
-        audio_url = f"/static/uploads/{audio_filename}"
-
-        transcribed, src = transcribe_audio(audio_path)
-        if transcribed and src == "speech_recognition":
-            if description and description.strip():
-                description = f"{description.strip()} | [Voice Note: {transcribed}]"
-            else:
-                description = transcribed
-            transcription_used = True
-        elif transcribed:
-            if description and description.strip():
-                description = f"{description.strip()} | [Voice Note: {transcribed}]"
-            else:
-                description = transcribed
+        audio_path = storage.receive(audio_file, "audio", prefix="audio_")
+        transcription_used = audio_transcribed
+        if not audio_transcribed:  # otherwise the description already contains the checked transcript
+            transcribed, _ = transcribe_audio(audio_path)
+            if transcribed:
                 transcription_used = True
+                description = f"{description} | [Voice Note: {transcribed}]" if description else transcribed
+                original_description = description
+        audio_url = storage.keep(db, audio_path)
 
     # Fallback if text description is omitted (text is optional)
     if not description or not description.strip():
@@ -869,22 +834,8 @@ def raise_complaint(
     )
 
     # ── 3.5 Handle Image Upload & Multimodal Evidence Verification ────────────
-    image_path = None
-    web_url = None
-    if file:
-        file_ext = os.path.splitext(file.filename or "image.jpg")[1] or ".jpg"
-        unique_filename = f"{uuid.uuid4()}{file_ext}"
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-        file_path = os.path.join(settings.UPLOAD_DIR, unique_filename)
-
-        with open(file_path, "wb") as buf:
-            shutil.copyfileobj(file.file, buf)
-
-        web_url = f"/static/uploads/{unique_filename}"
-        image_path = file_path
-
+    image_path = storage.receive(file, "image")
     effective_cat_name = category.name if category else predicted_cat_name
-    from datetime import datetime
     evidence_data = compute_evidence_trust(
         live_lat=location_latitude,
         live_lon=location_longitude,
@@ -897,20 +848,13 @@ def raise_complaint(
         original_filename=file.filename if file else None,
     )
 
-    # ── 3.6 Enforce Image-Text Matching Gate (Reject Mismatched Evidence) ───────
-    if image_path:
+    # ── 3.6 Photo does not match: ask the citizen to confirm, then let an officer decide ──
+    # The vision model can be wrong, so it must not be able to block a genuine complaint.
+    if not confirm_mismatch:
         sem_status = evidence_data.get("semantic_match_status")
-        is_indoor = (
-            evidence_data.get("image_category") == "Indoor Device / Screen" or
-            evidence_data.get("quality_check") == "INDOOR_DEVICE"
-        )
+        is_indoor = evidence_data.get("image_category") == "Indoor Device / Screen"
         if sem_status == "MISMATCH" or is_indoor:
-            # Clean up the temporarily uploaded evidence file
-            if file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception:
-                    pass
+            storage.discard(image_path)
 
             # Extract specific semantic rejection reason
             reasons = clean_gate_reasons(evidence_data.get("gate_reasons"))
@@ -983,7 +927,14 @@ def raise_complaint(
     duplicate_score = 0.0
     dup_review_flag = None
     dup_details = {}
-    if not assigned_duplicate_id:
+    if assigned_duplicate_id:
+        # Only a nearby complaint that is not closed can be joined: joining also lets the citizen see it.
+        target = db.query(Complaint).filter(
+            Complaint.id == assigned_duplicate_id, Complaint.status != "Closed").first()
+        if not target or haversine_distance(
+                location_latitude, location_longitude, target.location_latitude, target.location_longitude) > 300:
+            assigned_duplicate_id = None
+    if not assigned_duplicate_id and not separate_issue:
         is_dup, dup_id, score, dup_review_flag, dup_details = check_duplicate_complaint(
             db, location_latitude, location_longitude, translated_desc, category.id,
             distance_threshold_m=100.0, similarity_threshold=0.85,
@@ -998,7 +949,7 @@ def raise_complaint(
         elif dup_review_flag in ["MANUAL_REVIEW_CONFLICT", "INCONCLUSIVE_REVIEW"]:
             # Requirements 3 & 5: Flag for manual review instead of auto-merging or marking suspicious
             evidence_data["verification_decision"] = "MANUAL_REVIEW"
-    else:
+    elif assigned_duplicate_id:
         duplicate_score = 1.0
 
     # Ensure assigned_duplicate_id links to root operational complaint
@@ -1020,20 +971,19 @@ def raise_complaint(
 
     # Idempotency check: did this citizen already submit a duplicate report for this parent complaint?
     if assigned_duplicate_id and parent_complaint:
-        from datetime import datetime as dt
         existing_report = db.query(Complaint).filter(
             Complaint.citizen_id == current_user.id,
             Complaint.duplicate_of_complaint_id == assigned_duplicate_id,
         ).order_by(Complaint.created_at.desc()).first()
 
         if existing_report:
-            time_diff = (dt.utcnow() - existing_report.created_at).total_seconds()
+            time_diff = (datetime.utcnow() - existing_report.created_at).total_seconds()
             if existing_report.description == translated_desc or existing_report.original_description == original_description or time_diff < 600:
                 # Idempotent response: return existing child complaint without duplicate creation or impact inflation
+                storage.discard(image_path)
                 return serialize_complaint(existing_report, db)
 
     # ── 5. Compute SLA Deadlines (Response & Resolution SLAs) ─────────────────
-    from datetime import datetime
     sla_deadline = compute_resolution_sla_deadline(db, category.id, predicted_priority)
     response_sla_deadline = compute_response_sla_deadline(db, category.id, predicted_priority)
 
@@ -1063,6 +1013,7 @@ def raise_complaint(
         is_escalated=False,
         reopen_count=0,
     )
+    store_embedding(complaint)
     db.add(complaint)
     db.flush()
 
@@ -1155,7 +1106,7 @@ def raise_complaint(
 
         db_image = ComplaintImage(
             complaint_id=complaint.id,
-            image_url=web_url,
+            image_url=storage.keep(db, image_path),
             image_type="Reporting",
             is_verified=is_verified,
             confidence_score=img_conf,
@@ -1201,71 +1152,142 @@ def raise_complaint(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# GET /complaints  — list (role-filtered)
+# GET /complaints  — one page of the caller's complaints, light enough to load instantly.
+# Photos, history and evidence come from GET /complaints/{id} when one is opened.
 # ─────────────────────────────────────────────────────────────────────────────
-@router.get("", response_model=List[ComplaintResponse])
-def get_complaints(
-    status_filter: Optional[str] = None,
-    category_id:   Optional[int] = None,
-    priority:      Optional[str] = None,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
-):
-    query = db.query(Complaint).options(
-        joinedload(Complaint.citizen),
-        joinedload(Complaint.category).joinedload(ComplaintCategory.department),
-        joinedload(Complaint.assigned_officer).joinedload(Officer.user),
-        selectinload(Complaint.images),
-        selectinload(Complaint.status_history).joinedload(ComplaintStatusHistory.changed_by_user),
-        joinedload(Complaint.ai_prediction).joinedload(AIPrediction.predicted_category),
-        joinedload(Complaint.evidence_check),
-    )
+LIST_TABS = {
+    "open": OPEN_STATUSES,
+    "new": ["Registered"],
+    "active": ["Accepted", "In Progress"],
+    "reopened": ["Reopened"],
+    "completed": ["Resolved", "Closed"],
+}
 
-    if current_user.role.name == "Citizen":
-        query = query.filter(Complaint.citizen_id == current_user.id)
-    elif current_user.role.name == "Officer":
-        officer = db.query(Officer).filter(Officer.user_id == current_user.id).first()
-        if not officer:
+
+def _visible_to(current_user: User, db: Session) -> list:
+    """Filters limiting a list to what this person may see."""
+    role = current_user.role.name
+    if role == "Citizen":
+        return [Complaint.citizen_id == current_user.id]
+    if role == "Officer":
+        officer_id = db.query(Officer.id).filter(Officer.user_id == current_user.id).scalar()
+        if not officer_id:
             raise HTTPException(status_code=400, detail="Officer profile not found")
-        query = query.filter(Complaint.assigned_officer_id == officer.id)
-    # Admin sees everything
-
-    if status_filter:
-        query = query.filter(Complaint.status == status_filter)
-    if category_id:
-        query = query.filter(Complaint.category_id == category_id)
-    if priority:
-        query = query.filter(Complaint.priority == priority)
-
-    complaints = query.order_by(Complaint.created_at.desc()).all()
-    user_role = current_user.role.name if current_user and hasattr(current_user, "role") and current_user.role else None
-    return [serialize_complaint(c, db, user_role=user_role) for c in complaints]
+        return [Complaint.assigned_officer_id == officer_id]
+    return []
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# GET /complaints/nearby
-# ─────────────────────────────────────────────────────────────────────────────
-@router.get("/nearby", response_model=List[ComplaintResponse])
-def get_nearby_complaints(
-    latitude:      float,
-    longitude:     float,
-    radius_meters: float = 1000.0,
+@router.get("", response_model=ComplaintListResponse)
+def list_complaints(
+    tab: Optional[str] = Query(None, pattern="^(open|new|active|reopened|completed)$"),
+    search: Optional[str] = Query(None, max_length=100),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    delta = 0.01
-    candidates = db.query(Complaint).filter(
-        Complaint.location_latitude.between(latitude - delta, latitude + delta),
-        Complaint.location_longitude.between(longitude - delta, longitude + delta)
-    ).all()
+    scope = _visible_to(current_user, db)
+    if search and search.strip():
+        term = search.strip().lstrip("#")
+        like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        matches = [Complaint.description.ilike(like), Complaint.original_description.ilike(like),
+                   Complaint.location_address.ilike(like),
+                   Complaint.category.has(ComplaintCategory.name.ilike(like))]
+        if term.isdigit() and len(term) < 10:
+            matches.append(Complaint.id == int(term))
+        scope.append(or_(*matches))
 
-    user_role = current_user.role.name if current_user and hasattr(current_user, "role") and current_user.role else None
-    nearby = []
-    for c in candidates:
-        dist = haversine_distance(latitude, longitude, c.location_latitude, c.location_longitude)
-        if dist <= radius_meters:
-            nearby.append(serialize_complaint(c, db, user_role=user_role))
-    return nearby
+    by_status = dict(db.query(Complaint.status, func.count(Complaint.id)).filter(*scope).group_by(Complaint.status))
+    counts = {"all": sum(by_status.values())}
+    counts.update({name: sum(by_status.get(s, 0) for s in statuses) for name, statuses in LIST_TABS.items()})
+
+    query = db.query(Complaint).options(
+        load_only(
+            Complaint.category_id, Complaint.description, Complaint.original_description, Complaint.location_address,
+            Complaint.status, Complaint.priority, Complaint.impact_count, Complaint.duplicate_of_complaint_id,
+            Complaint.sla_deadline, Complaint.response_sla_deadline, Complaint.sla_status, Complaint.is_escalated,
+            Complaint.citizen_verified, Complaint.created_at, Complaint.updated_at,
+        ),
+        joinedload(Complaint.category).joinedload(ComplaintCategory.department),
+        selectinload(Complaint.status_history).load_only(
+            ComplaintStatusHistory.complaint_id, ComplaintStatusHistory.status, ComplaintStatusHistory.created_at),
+    ).filter(*scope)
+    if tab:
+        query = query.filter(Complaint.status.in_(LIST_TABS[tab]))
+    # Work waiting on this person first: citizens confirm resolved work, officers have deadlines.
+    if current_user.role.name == "Officer":
+        order = [case((Complaint.status.in_(OPEN_STATUSES), 0), else_=1), Complaint.sla_deadline.asc().nullslast()]
+    else:
+        order = [case(((Complaint.status == "Resolved") & Complaint.citizen_verified.is_(None), 0), else_=1),
+                 Complaint.created_at.desc()]
+    rows = query.order_by(*order, Complaint.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+
+    officer_view = current_user.role.name == "Officer"
+    items = []
+    for c in rows:
+        text = c.description if officer_view else (c.original_description or c.description)
+        if officer_view and is_untranslated_script(text):
+            text = "Translation unavailable"
+        items.append({
+            "id": c.id,
+            "category_name": c.category.name,
+            "department_name": c.category.department.name,
+            "description": text if len(text or "") <= 180 else text[:177].rstrip() + "…",
+            "location_address": c.location_address,
+            "status": c.status,
+            "priority": c.priority,
+            "impact_count": c.impact_count or 1,
+            "is_duplicate": bool(c.duplicate_of_complaint_id),
+            "citizen_verified": c.citizen_verified,
+            "created_at": c.created_at,
+            "sla_summary": get_sla_summary(c),
+        })
+    total = counts[tab] if tab else counts["all"]
+    return {"items": items, "total": total, "page": page, "page_size": page_size, "counts": counts}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# GET /complaints/nearby  — open issues around a point, without anyone's personal details
+# ─────────────────────────────────────────────────────────────────────────────
+@router.get("/nearby", response_model=List[NearbyComplaint])
+def get_nearby_complaints(
+    latitude:      float = Query(..., ge=-90, le=90),
+    longitude:     float = Query(..., ge=-180, le=180),
+    radius_meters: float = Query(1000.0, gt=0, le=10000),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_active_user)
+):
+    lat_delta = radius_meters / 111_000
+    lon_delta = lat_delta / max(0.01, cos(radians(latitude)))
+    rows = db.query(
+        Complaint.id, Complaint.location_latitude, Complaint.location_longitude, Complaint.status,
+        Complaint.priority, Complaint.impact_count, Complaint.created_at, ComplaintCategory.name.label("category_name"),
+    ).join(ComplaintCategory, Complaint.category_id == ComplaintCategory.id).filter(
+        Complaint.location_latitude.between(latitude - lat_delta, latitude + lat_delta),
+        Complaint.location_longitude.between(longitude - lon_delta, longitude + lon_delta),
+        Complaint.status.in_(OPEN_STATUSES),
+        Complaint.duplicate_of_complaint_id.is_(None),
+    ).order_by(Complaint.created_at.desc()).limit(300).all()
+    return [
+        r._asdict() for r in rows
+        if haversine_distance(latitude, longitude, r.location_latitude, r.location_longitude) <= radius_meters
+    ]
+
+
+def _require_access(complaint: Complaint, current_user: User, db: Session) -> None:
+    """Citizens see their own reports and the complaint those are linked to; officers see their department's."""
+    role = current_user.role.name
+    if role == "Citizen" and complaint.citizen_id != current_user.id:
+        linked = db.query(Complaint.id).filter(
+            Complaint.duplicate_of_complaint_id == complaint.id, Complaint.citizen_id == current_user.id
+        ).first()
+        if not linked:
+            raise HTTPException(status_code=403, detail="Not authorized to view this complaint")
+    elif role == "Officer":
+        officer = db.query(Officer).filter(Officer.user_id == current_user.id).first()
+        if not officer or (complaint.assigned_officer_id != officer.id
+                           and complaint.category.department_id != officer.department_id):
+            raise HTTPException(status_code=403, detail="Not authorized to view this complaint")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1277,66 +1299,14 @@ def get_complaint_by_id(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    complaint = db.query(Complaint).filter(Complaint.id == id).first()
+    complaint = db.query(Complaint).options(*COMPLAINT_EAGER_OPTIONS).filter(Complaint.id == id).first()
     if not complaint:
         raise HTTPException(status_code=404, detail="Complaint not found")
+    _require_access(complaint, current_user, db)
+    detail = serialize_complaint(complaint, db, user_role=current_user.role.name)
     if current_user.role.name == "Citizen" and complaint.citizen_id != current_user.id:
-        is_linked = db.query(Complaint).filter(
-            Complaint.duplicate_of_complaint_id == complaint.id,
-            Complaint.citizen_id == current_user.id
-        ).first() is not None
-        if not is_linked:
-            raise HTTPException(status_code=403, detail="Not authorized to view this complaint")
-    user_role = current_user.role.name if current_user and hasattr(current_user, "role") and current_user.role else None
-    return serialize_complaint(complaint, db, user_role=user_role)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# GET /complaints/{id}/evidence — Phase 9 Hard Gate & Evidence Check Details
-# ─────────────────────────────────────────────────────────────────────────────
-@router.get("/{id}/evidence", response_model=EvidenceCheckResponse)
-def get_complaint_evidence(
-    id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
-):
-    complaint = db.query(Complaint).filter(Complaint.id == id).first()
-    if not complaint:
-        raise HTTPException(status_code=404, detail="Complaint not found")
-    if current_user.role.name == "Citizen" and complaint.citizen_id != current_user.id:
-        is_linked = db.query(Complaint).filter(
-            Complaint.duplicate_of_complaint_id == complaint.id,
-            Complaint.citizen_id == current_user.id
-        ).first() is not None
-        if not is_linked:
-            raise HTTPException(status_code=403, detail="Not authorized to view this complaint")
-    if not complaint.evidence_check:
-        raise HTTPException(status_code=404, detail="Evidence check not found for this complaint")
-
-    ev = complaint.evidence_check
-    return {
-        "verification_decision":    getattr(ev, "verification_decision", "VERIFIED") or "VERIFIED",
-        "trust_score":              ev.trust_score,
-        "trust_level":              ev.trust_level,
-        "live_gps_provided":        ev.live_gps_provided,
-        "exif_gps_found":           ev.exif_gps_found,
-        "gps_distance_m":           ev.gps_distance_m,
-        "gps_match":                ev.gps_match,
-        "gps_accuracy":             getattr(ev, "gps_accuracy", None),
-        "geo_status":               getattr(ev, "geo_status", "MATCH") or "MATCH",
-        "timestamp_valid":          ev.timestamp_valid,
-        "freshness_status":         getattr(ev, "freshness_status", "FRESH") or "FRESH",
-        "vision_objects_detected":  ev.vision_objects_detected,
-        "vision_agreement_score":   ev.vision_agreement_score,
-        "semantic_match_status":    getattr(ev, "semantic_match_status", "MATCH") or "MATCH",
-        "semantic_confidence":      getattr(ev, "semantic_confidence", 0.0) or 0.0,
-        "image_category":           getattr(ev, "image_category", None),
-        "is_reused_image":          getattr(ev, "is_reused_image", False) or False,
-        "reused_complaint_id":      getattr(ev, "reused_complaint_id", None),
-        "quality_check":            getattr(ev, "quality_check", None),
-        "gate_reasons":             getattr(ev, "gate_reasons", None),
-        "verification_details":     ev.verification_details,
-    }
+        detail["citizen_name"] = "Another resident"
+    return detail
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1355,6 +1325,8 @@ def update_complaint_status(
 
     old_status = complaint.status
     new_status = status_update.status
+    if new_status not in ALL_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Unknown status '{new_status}'.")
 
     if current_user.role.name == "Citizen":
         if complaint.citizen_id != current_user.id:
@@ -1449,6 +1421,8 @@ def resolve_complaint(
     officer = db.query(Officer).filter(Officer.user_id == current_user.id).first()
     if not officer or complaint.assigned_officer_id != officer.id:
         raise HTTPException(status_code=403, detail="Unauthorized: You are not assigned to this complaint")
+    if complaint.status not in ["Accepted", "In Progress", "Reopened"]:
+        raise HTTPException(status_code=400, detail=f"A complaint that is '{complaint.status}' cannot be resolved. Accept it first.")
 
     # ── Basic validation before resolution (Phase 12 Requirements 3, 4, 5) ────
     # 1. Descriptive remediation notes validation
@@ -1485,53 +1459,20 @@ def resolve_complaint(
             detail="After-resolution photo proof is mandatory before a complaint can be marked Resolved."
         )
 
-    file_ext = os.path.splitext(file.filename or "resolution.jpg")[1].lower() or ".jpg"
-    if file_ext not in [".jpg", ".jpeg", ".png", ".webp"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid image format. Proof photo must be a valid JPG, PNG, or WEBP file."
-        )
-
-    contents = file.file.read()
-    if len(contents) < 2048:
-        raise HTTPException(
-            status_code=400,
-            detail="Resolution proof image is empty or too small (< 2KB). Please provide a valid, clear photograph of completed remediation."
-        )
-
-    # Verify image usability & integrity using PIL
-    try:
-        img = Image.open(io.BytesIO(contents))
-        img.verify()
-        img = Image.open(io.BytesIO(contents))
-        width, height = img.size
-        if width < 60 or height < 60:
-            raise ValueError("Image dimensions too small")
-    except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail="Resolution proof image file is corrupted, unreadable, or clearly unusable."
-        )
-
-    # Save verified resolution image
-    unique_filename = f"resolution_{uuid.uuid4()}{file_ext}"
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(settings.UPLOAD_DIR, unique_filename)
-
-    with open(file_path, "wb") as buf:
-        buf.write(contents)
-
-    web_url = f"/static/uploads/{unique_filename}"
+    file_path = storage.receive(file, "image", prefix="resolution_")
     is_verified, img_conf, res_quality, res_details = verify_resolution_evidence(
         image_path=file_path,
         category_name=complaint.category.name if complaint.category else "General Civic",
         resolution_remarks=clean_remarks,
         complaint_description=complaint.description or ""
     )
+    if res_quality == "QUALITY_FAIL":
+        storage.discard(file_path)
+        raise HTTPException(status_code=400, detail="The photo is too small or unreadable to serve as proof. Please upload a clearer one.")
 
     db.add(ComplaintImage(
         complaint_id=complaint.id,
-        image_url=web_url,
+        image_url=storage.keep(db, file_path),
         image_type="Resolution",
         is_verified=is_verified,
         confidence_score=img_conf,
@@ -1719,38 +1660,3 @@ def citizen_verify_resolution(
     db.refresh(complaint)
     user_role = current_user.role.name if current_user and hasattr(current_user, "role") and current_user.role else None
     return serialize_complaint(complaint, db, user_role=user_role)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# GET /complaints/{id}/evidence  — inspect evidence trust breakdown
-# ─────────────────────────────────────────────────────────────────────────────
-@router.get("/{id}/evidence")
-def get_complaint_evidence(
-    id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_active_user)
-):
-    complaint = db.query(Complaint).filter(Complaint.id == id).first()
-    if not complaint:
-        raise HTTPException(status_code=404, detail="Complaint not found")
-    if current_user.role.name == "Citizen" and complaint.citizen_id != current_user.id:
-        raise HTTPException(status_code=403, detail="Not authorized")
-
-    ev = complaint.evidence_check
-    if not ev:
-        return {"message": "No evidence check record found for this complaint."}
-
-    return {
-        "complaint_id": id,
-        "trust_score": ev.trust_score,
-        "trust_level": ev.trust_level,
-        "live_gps_provided": ev.live_gps_provided,
-        "exif_gps_found": ev.exif_gps_found,
-        "gps_distance_m": ev.gps_distance_m,
-        "gps_match": ev.gps_match,
-        "vision_agreement_score": ev.vision_agreement_score,
-        "vision_objects_detected": ev.vision_objects_detected,
-        "timestamp_valid": ev.timestamp_valid,
-        "verification_details": ev.verification_details,
-        "created_at": ev.created_at,
-    }

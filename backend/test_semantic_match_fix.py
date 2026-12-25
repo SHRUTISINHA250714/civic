@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 # Ensure backend root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from backend.app.services import ai_gateway
 from backend.app.services.evidence import (
     build_gemini_vision_prompt,
     parse_gemini_vision_response,
@@ -42,27 +43,17 @@ def test_case_1_gemini_match_foreign_scene():
     assert cat == category, f"Expected category '{category}', got '{cat}'"
 
     # 2. Test end-to-end evaluate_semantic_match with mocked Gemini
-    mock_model = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.text = "MATCH: Shows a severe water pipe burst on a street."
-    mock_model.generate_content.return_value = mock_resp
-
-    with patch("backend.app.services.evidence.settings") as mock_settings, \
-         patch("backend.app.services.evidence.PILImage.open") as mock_open:
-        mock_settings.GEMINI_API_KEY = "dummy_valid_gemini_api_key_long_enough_12345"
-        mock_settings.GEMINI_MODEL = "gemini-flash-latest"
-        mock_open.return_value.__enter__.return_value = MagicMock()
-
-        with patch("google.generativeai.GenerativeModel", return_value=mock_model):
-            status, conf, cat, det = evaluate_semantic_match(
-                complaint_text=complaint_desc,
-                category_name=category,
-                detected_objects=["car", "truck"],
-                is_indoor_device=False,
-                image_path=__file__  # any existing path
-            )
-            assert status == "MATCH", f"Expected MATCH, got {status}"
-            print(f"  ✓ Mocked Gemini evaluate_semantic_match returned: {status} ({conf})")
+    reply = ai_gateway.Result("MATCH: Shows a severe water pipe burst on a street.", "test")
+    with patch("backend.app.services.evidence.ai_gateway.look_at_photo", return_value=reply):
+        status, conf, cat, det = evaluate_semantic_match(
+            complaint_text=complaint_desc,
+            category_name=category,
+            detected_objects=["car", "truck"],
+            is_indoor_device=False,
+            image_path=__file__  # any existing path
+        )
+        assert status == "MATCH", f"Expected MATCH, got {status}"
+        print(f"  ✓ Mocked evaluate_semantic_match returned: {status} ({conf})")
 
     print("  ✓ PASS: Foreign scene water pipe burst correctly validated as MATCH.")
 

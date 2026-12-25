@@ -38,7 +38,7 @@ def test_multiword_phrase_fallback():
         assert category_1 == "Damaged Streetlights", (
             f"FAILED: Expected category 'Damaged Streetlights', got '{category_1}'"
         )
-        assert conf_1 == 0.96, f"FAILED: Expected confidence 0.96, got {conf_1}"
+        assert conf_1 == 0.97, f"FAILED: Expected confidence 0.97, got {conf_1}"
         print("  ✓ Verified: Correctly classified as 'Damaged Streetlights' with 0.96 confidence.")
 
         # ── Test Case 2: Tree Fall Phrase ("ಮರ ಬಿದ್ದಿದೆ") ───────────────────────

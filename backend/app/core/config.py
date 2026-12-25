@@ -1,61 +1,88 @@
 import os
-from typing import List, Optional
-from pydantic_settings import BaseSettings
-from pydantic import AnyHttpUrl
+from typing import Annotated, List, Optional
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+ON_VERCEL = bool(os.environ.get("VERCEL"))
+
+# This value was committed to the repository, so anyone can sign a valid token with it.
+PUBLISHED_SECRET = "karnataka_civic_grievance_management_ai_secret_key_2026"
+
 
 class Settings(BaseSettings):
+    # Absolute path: a relative ".env" is silently missed when the server is started from
+    # another folder, which then falls back to a local database and the published secret.
+    model_config = SettingsConfigDict(
+        case_sensitive=True, env_file=os.path.join(ROOT_DIR, ".env"), extra="ignore"
+    )
+
     API_V1_STR: str = "/api/v1"
     PROJECT_NAME: str = "CivicAI Karnataka"
-    
-    # JWT & Security
-    SECRET_KEY: str = "karnataka_civic_grievance_management_ai_secret_key_2026"
+
+    # "production" refuses to start with an unsafe configuration (see validate_for_production).
+    ENVIRONMENT: str = "production" if ON_VERCEL else "development"
+
+    # JWT & security
+    SECRET_KEY: str = PUBLISHED_SECRET
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 1 day
-    
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24
+    CRON_SECRET: Optional[str] = None
+
     # Database
     DATABASE_URL: str = "postgresql://postgres:postgres@localhost:5432/civic_karnataka"
-    
+
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:
-        url = self.DATABASE_URL
-        if not url:
-            return url
-        # Fix legacy postgres:// schema prefix (e.g. from Neon) for SQLAlchemy 2.0
+        url = self.DATABASE_URL.strip()
         if url.startswith("postgres://"):
             url = url.replace("postgres://", "postgresql://", 1)
-        # Enforce sslmode=require for Neon / remote PostgreSQL if not present
-        if "localhost" not in url and "127.0.0.1" not in url and "sslmode" not in url:
-            sep = "&" if "?" in url else "?"
-            url = f"{url}{sep}sslmode=require"
+        if url and "localhost" not in url and "127.0.0.1" not in url and "sslmode" not in url:
+            url = f"{url}{'&' if '?' in url else '?'}sslmode=require"
         return url
-    
-    # CORS Origins
-    BACKEND_CORS_ORIGINS: List[str] = [
+
+    # Comma-separated in the environment: https://app.example.com,https://www.example.com
+    BACKEND_CORS_ORIGINS: Annotated[List[str], NoDecode] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
     ]
-    
-    # Image uploads settings (resolved to absolute path regardless of launch CWD)
-    ROOT_PROJECT_DIR: str = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    UPLOAD_DIR: str = os.path.join(ROOT_PROJECT_DIR, "static", "uploads")
-    
-    # AI models settings
-    SENTENCE_TRANSFORMER_MODEL: str = "all-MiniLM-L6-v2"
-    YOLO_MODEL: str = "CivicAI_YOLO11n_best.pt"  # Specialized civic hazard detection
+
+    @field_validator("BACKEND_CORS_ORIGINS", mode="before")
+    @classmethod
+    def _split_origins(cls, value):
+        if isinstance(value, str):
+            parts = value.strip().strip("[]").split(",")
+            return [p.strip().strip("\"'").rstrip("/") for p in parts if p.strip()]
+        return value
+
+    # Uploads: "local" keeps files on disk; "database" keeps them in Postgres, for hosts
+    # whose disk is wiped on restart (Vercel, Render free).
+    STORAGE_BACKEND: str = "database" if ON_VERCEL else "local"
+    ROOT_PROJECT_DIR: str = ROOT_DIR
+    UPLOAD_DIR: str = "/tmp/civic-uploads" if ON_VERCEL else os.path.join(ROOT_DIR, "static", "uploads")
+    MAX_UPLOAD_MB: int = 10
+
+    # Hosted AI (all optional; every feature has a local fallback)
+    GROQ_API_KEY: Optional[str] = None
+    GROQ_TEXT_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_VISION_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_SPEECH_MODEL: str = "whisper-large-v3"
     GEMINI_API_KEY: Optional[str] = None
-    
-    # Hugging Face Vision Provider settings (Qwen2.5-VL-3B-Instruct)
-    HUGGINGFACE_API_KEY: Optional[str] = None
-    HF_TOKEN: Optional[str] = None
-    HUGGINGFACE_VISION_MODEL: str = "Qwen/Qwen2.5-VL-3B-Instruct"
-    VISION_PROVIDER: str = "both"  # "both" (compare both), "qwen", "gemini"
-    
-    class Config:
-        case_sensitive = True
-        env_file = ".env"
-        extra = "allow"
+    GEMINI_MODEL: str = "gemini-flash-lite-latest"
+    GEMINI_BACKUP_MODEL: str = "gemini-flash-latest"
+
+    def validate_for_production(self) -> None:
+        if self.ENVIRONMENT != "production":
+            return
+        if self.SECRET_KEY == PUBLISHED_SECRET or len(self.SECRET_KEY) < 32:
+            raise RuntimeError(
+                "SECRET_KEY must be a private random value in production. "
+                'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
+
 
 settings = Settings()
+settings.validate_for_production()
 
-# Ensure directories exist
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)

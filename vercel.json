@@ -1,0 +1,14 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "regions": ["cle1"],
+  "functions": {
+    "index.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{frontend,dataset,static,backups,backend/venv,backend/tests,backend/static}/**"
+    }
+  },
+  "crons": [
+    { "path": "/api/v1/dashboard/cron/sla-check", "schedule": "30 1 * * *" }
+  ]
+}

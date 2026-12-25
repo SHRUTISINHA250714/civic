@@ -7,12 +7,12 @@ Provides:
   - Batch update of SLA status across active complaints
   - Escalation notification helpers
 """
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Optional, Tuple
-from sqlalchemy.orm import Session
-from sqlalchemy import and_
+from sqlalchemy.orm import Session, joinedload
 
 from backend.app.models.complaint import Complaint, SLAPolicy, Notification
+from backend.app.services.predictive import delay_risk_pct
 
 # ── Separate Response SLA and Resolution SLA Default Timings ───────────────────
 # Critical: 2h response, 24h resolution
@@ -100,6 +100,7 @@ compute_sla_deadline = compute_resolution_sla_deadline
 def get_sla_status(
     complaint: Complaint,
     db: Optional[Session] = None,
+    warning_threshold: Optional[float] = None,
 ) -> Tuple[str, float]:
     """
     Evaluates the current Resolution SLA status of a complaint.
@@ -107,6 +108,7 @@ def get_sla_status(
       - "Normal"  : < warning threshold elapsed
       - "Warning" : >= warning threshold but not yet breached
       - "Breached": resolution deadline passed
+    The threshold is taken from the argument, else the SLA policy if `db` is given, else 75%.
     """
     if not complaint.sla_deadline:
         return "Normal", 0.0
@@ -119,21 +121,15 @@ def get_sla_status(
     if total_seconds <= 0:
         return "Breached", 1.0
 
-    elapsed_seconds = (now - filed_at).total_seconds()
-    pct_elapsed = elapsed_seconds / total_seconds
+    pct_elapsed = (now - filed_at).total_seconds() / total_seconds
 
-    # Fetch warning threshold from policy if DB provided
-    warning_threshold = 0.75
-    if db:
-        try:
-            policy = db.query(SLAPolicy).filter(
-                SLAPolicy.category_id == complaint.category_id,
-                SLAPolicy.priority == complaint.priority,
-            ).first()
-            if policy and policy.warning_threshold_pct:
-                warning_threshold = policy.warning_threshold_pct
-        except Exception:
-            pass
+    if warning_threshold is None and db:
+        policy = db.query(SLAPolicy).filter(
+            SLAPolicy.category_id == complaint.category_id,
+            SLAPolicy.priority == complaint.priority,
+        ).first()
+        warning_threshold = policy.warning_threshold_pct if policy else None
+    warning_threshold = warning_threshold or 0.75
 
     if now > deadline:
         return "Breached", pct_elapsed
@@ -143,160 +139,83 @@ def get_sla_status(
         return "Normal", pct_elapsed
 
 
+def duration_text(hours: float) -> str:
+    """0.5 -> '30 min', 5.2 -> '5 hours', 2265 -> '94 days'."""
+    hours = abs(hours)
+    if hours < 1:
+        return f"{max(1, round(hours * 60))} min"
+    value, unit = (round(hours), "hour") if hours < 48 else (round(hours / 24), "day")
+    return f"{value} {unit}{'' if value == 1 else 's'}"
+
+
 def update_all_sla_statuses(db: Session) -> int:
     """
-    Scans all active (non-Closed, non-Resolved) complaints and updates their
-    sla_status and response_sla_status fields. Sends escalation notifications for
-    actual breaches.
-    Returns count of updated records.
+    Re-evaluates every open complaint against its deadlines, marks breaches and notifies the
+    officer and the citizen once per stage. Returns how many complaints or notices changed.
     """
-    active_statuses = ["Registered", "Accepted", "In Progress", "Reopened"]
-    complaints = db.query(Complaint).filter(
-        Complaint.status.in_(active_statuses),
+    from backend.app.models.user import Officer
+
+    complaints = db.query(Complaint).options(joinedload(Complaint.category)).filter(
+        Complaint.status.in_(["Registered", "Accepted", "In Progress", "Reopened"]),
         Complaint.sla_deadline.isnot(None),
     ).all()
+    # Looked up once here: doing it per complaint meant several queries for each one.
+    thresholds = {
+        (p.category_id, p.priority): p.warning_threshold_pct for p in db.query(SLAPolicy).all()
+    }
+    officer_users = dict(db.query(Officer.id, Officer.user_id).all())
+    already_sent = set(
+        db.query(Notification.complaint_id, Notification.notification_type)
+        .filter(Notification.notification_type.like("SLA%")).distinct().all()
+    )
 
     updated = 0
     now = datetime.utcnow()
 
-    for c in complaints:
-        new_status, pct = get_sla_status(c, db)
-        old_status = c.sla_status or "Normal"
+    def notify(user_id: Optional[int], c: Complaint, message: str, kind: str) -> None:
+        if user_id:
+            db.add(Notification(user_id=user_id, complaint_id=c.id, message=message, notification_type=kind))
 
-        # Update response SLA status
+    for c in complaints:
+        category = c.category.name if c.category else "General"
+        officer_user = officer_users.get(c.assigned_officer_id)
+        old_status = c.sla_status or "Normal"
+        new_status, _ = get_sla_status(c, warning_threshold=thresholds.get((c.category_id, c.priority)))
+
+        # ── Response SLA ─────────────────────────────────────────────────────
         if c.status == "Registered":
-            resp_deadline = getattr(c, "response_sla_deadline", None) or compute_response_sla_deadline(
-                db, c.category_id, c.priority, c.created_at
+            deadline = c.response_sla_deadline or compute_response_sla_deadline(
+                None, c.category_id, c.priority, c.created_at
             )
-            if now > resp_deadline and getattr(c, "response_sla_status", "Pending") != "Breached":
+            if now > deadline and c.response_sla_status != "Breached":
                 c.response_sla_status = "Breached"
                 updated += 1
-        else:
-            if hasattr(c, "response_sla_status") and c.response_sla_status not in ["Met", "Responded"]:
-                c.response_sla_status = "Met"
-                updated += 1
 
+        # ── Resolution SLA ───────────────────────────────────────────────────
         if new_status != old_status:
             c.sla_status = new_status
             updated += 1
-
-            # ── Actual resolution breach (only when deadline passed) ──────────
             if new_status == "Breached" and not c.is_escalated:
                 c.is_escalated = True
+            if new_status == "Breached" and get_escalation_details(c)[0] == 1:  # later levels are announced below
+                notify(officer_user, c, f"Complaint #{c.id} ({category}) has passed its resolution deadline. "
+                                        "Please act on it now.", "SLA_Breach")
+                notify(c.citizen_id, c, f"Your complaint #{c.id} has passed its resolution deadline and has been "
+                                        "escalated to a senior officer.", "SLA_Breach")
+            elif new_status == "Warning":
+                notify(officer_user, c, f"Complaint #{c.id} ({category}) is close to its resolution deadline.",
+                       "SLA_Warning")
 
-                # Notify officer
-                if c.assigned_officer_id:
-                    from backend.app.models.user import User, Officer
-                    officer = db.query(Officer).filter(
-                        Officer.id == c.assigned_officer_id
-                    ).first()
-                    if officer:
-                        officer_user = db.query(User).filter(
-                            User.id == officer.user_id
-                        ).first()
-                        if officer_user:
-                            cat_name = c.category.name if c.category else "General"
-                            db.add(Notification(
-                                user_id=officer_user.id,
-                                complaint_id=c.id,
-                                message=(
-                                    f"🚨 SLA BREACH: Complaint #{c.id} "
-                                    f"({cat_name}) has exceeded its "
-                                    f"resolution SLA deadline. Immediate action required!"
-                                ),
-                                notification_type="SLA_Breach",
-                            ))
+        # ── Further escalation, once per level ───────────────────────────────
+        if new_status == "Breached":
+            level, stage, overdue = get_escalation_details(c)
+            kind = f"SLA_Escalation_L{level}"
+            if level and level >= 2 and (c.id, kind) not in already_sent:
+                notify(officer_user, c, f"Complaint #{c.id} ({category}) is {duration_text(overdue)} overdue. {stage}.", kind)
+                notify(c.citizen_id, c, f"Your complaint #{c.id} is {duration_text(overdue)} overdue. {stage}.", kind)
+                updated += 1
 
-                # Notify citizen
-                db.add(Notification(
-                    user_id=c.citizen_id,
-                    complaint_id=c.id,
-                    message=(
-                        f"⚠️ Your complaint #{c.id} has exceeded its SLA "
-                        f"resolution deadline and has been escalated to "
-                        f"management for priority action."
-                    ),
-                    notification_type="SLA_Breach",
-                ))
-
-            # ── Warning state → alert officer ─────────────────────────────────
-            elif new_status == "Warning" and old_status == "Normal":
-                if c.assigned_officer_id:
-                    from backend.app.models.user import User, Officer
-                    officer = db.query(Officer).filter(
-                        Officer.id == c.assigned_officer_id
-                    ).first()
-                    if officer:
-                        officer_user = db.query(User).filter(
-                            User.id == officer.user_id
-                        ).first()
-                        if officer_user:
-                            cat_name = c.category.name if c.category else "General"
-                            db.add(Notification(
-                                user_id=officer_user.id,
-                                complaint_id=c.id,
-                                message=(
-                                    f"⏰ SLA Warning: Complaint #{c.id} "
-                                    f"({cat_name}) is approaching its "
-                                    f"SLA deadline. Please resolve soon."
-                                ),
-                                notification_type="SLA_Warning",
-                            ))
-
-        # ── Progressive Escalation (STRICTLY for actual breaches) ─────────────
-        if new_status == "Breached" and now > c.sla_deadline:
-            esc_level, esc_stage, hours_overdue = get_escalation_details(c)
-            if esc_level and esc_level >= 2:
-                existing_esc_notif = db.query(Notification).filter(
-                    Notification.complaint_id == c.id,
-                    Notification.notification_type == f"SLA_Escalation_L{esc_level}"
-                ).first()
-                if not existing_esc_notif:
-                    cat_name = c.category.name if c.category else "General"
-                    if c.assigned_officer_id:
-                        from backend.app.models.user import User, Officer
-                        officer = db.query(Officer).filter(Officer.id == c.assigned_officer_id).first()
-                        if officer:
-                            officer_user = db.query(User).filter(User.id == officer.user_id).first()
-                            if officer_user:
-                                db.add(Notification(
-                                    user_id=officer_user.id,
-                                    complaint_id=c.id,
-                                    message=f"🚨 PROGRESSIVE ESCALATION: Complaint #{c.id} ({cat_name}) is {hours_overdue}h overdue. {esc_stage}.",
-                                    notification_type=f"SLA_Escalation_L{esc_level}"
-                                ))
-                    db.add(Notification(
-                        user_id=c.citizen_id,
-                        complaint_id=c.id,
-                        message=f"📢 Progressive Escalation Notice: Your grievance #{c.id} ({hours_overdue}h overdue) has progressed to {esc_stage}.",
-                        notification_type=f"SLA_Escalation_L{esc_level}"
-                    ))
-                    updated += 1
-
-        # ── Predictive SLA Early Warning Check (BEFORE resolution deadline) ───
-        elif new_status != "Breached" and now <= c.sla_deadline:
-            is_warn, prob, warn_msg = get_predictive_early_warning(c)
-            if is_warn:
-                existing_warn = db.query(Notification).filter(
-                    Notification.complaint_id == c.id,
-                    Notification.notification_type == "SLA_Predictive_Warning"
-                ).first()
-                if not existing_warn and c.assigned_officer_id:
-                    from backend.app.models.user import User, Officer
-                    officer = db.query(Officer).filter(Officer.id == c.assigned_officer_id).first()
-                    if officer:
-                        officer_user = db.query(User).filter(User.id == officer.user_id).first()
-                        if officer_user:
-                            cat_name = c.category.name if c.category else "General"
-                            db.add(Notification(
-                                user_id=officer_user.id,
-                                complaint_id=c.id,
-                                message=f"⚡ {warn_msg} for Complaint #{c.id} ({cat_name}). Prioritize this complaint.",
-                                notification_type="SLA_Predictive_Warning"
-                            ))
-                            updated += 1
-
-    if updated > 0:
+    if updated:
         db.commit()
     return updated
 
@@ -327,44 +246,23 @@ def get_escalation_details(complaint: Complaint) -> Tuple[Optional[int], Optiona
 
 def get_predictive_early_warning(complaint: Complaint) -> Tuple[bool, Optional[float], Optional[str]]:
     """
-    Calls Random Forest ML model before the resolution SLA deadline (now <= complaint.sla_deadline).
-    If breach risk >= 60%, triggers:
-      'AI Warning: X% probability of SLA breach'
+    Flags an open complaint that may miss its deadline. Kinds of issue that are often slow
+    (still open after 30 days in at least 20% of past cases) are flagged from half-time,
+    everything else at 75%. Returns (flagged, long-delay rate in %, message).
     """
-    if not complaint.sla_deadline:
+    if not complaint.sla_deadline or complaint.status in ["Resolved", "Closed"]:
         return False, None, None
-    now = datetime.utcnow()
-    if now > complaint.sla_deadline or complaint.status in ["Resolved", "Closed"]:
+    status, elapsed = get_sla_status(complaint)
+    if status == "Breached":
         return False, None, None
 
-    # Evaluate Random Forest ML breach risk before the deadline
-    try:
-        from backend.app.services.predictive import predictive_service, WARD_TO_ZONE
-        cat_name = complaint.category.name if complaint.category else "Others"
-        dept_code = complaint.category.department.code if complaint.category and complaint.category.department else "BBMP"
-        ward = "Central"
-        if complaint.location_address:
-            for w in WARD_TO_ZONE.keys():
-                if w in complaint.location_address.lower():
-                    ward = w.title()
-                    break
-
-        pred = predictive_service.predict_complaint_risk(
-            category=cat_name,
-            ward=ward,
-            priority=complaint.priority or "Medium",
-            dept=dept_code,
-            filed_at=complaint.created_at,
-            sla_status=complaint.sla_status or "Normal",
-            impact_count=getattr(complaint, "impact_count", 1) or 1
-        )
-        prob_pct = pred.get("sla_breach_probability_pct", 0.0)
-        if prob_pct >= 60.0:
-            msg = f"AI Warning: {prob_pct}% probability of SLA breach"
-            return True, prob_pct, msg
-        return False, prob_pct, None
-    except Exception:
-        return False, None, None
+    risk = delay_risk_pct(complaint.category.name if complaint.category else "Others", complaint.location_address)
+    if elapsed < (0.5 if risk >= 20 else 0.75):
+        return False, risk, None
+    message = f"{elapsed * 100:.0f}% of the time allowed has been used"
+    if risk >= 20:
+        message += f"; {risk:.0f}% of similar complaints took over 30 days"
+    return True, risk, message
 
 
 def get_sla_summary(complaint: Complaint) -> dict:
@@ -416,7 +314,7 @@ def get_sla_summary(complaint: Complaint) -> dict:
             else:
                 resolution_sla_status = "Breached SLA"
                 overdue_h = round((resolved_time - complaint.sla_deadline).total_seconds() / 3600.0, 1)
-                time_remaining_str = f"Resolved after breach (+{max(0.1, overdue_h)}h)"
+                time_remaining_str = f"Resolved {duration_text(overdue_h)} late"
                 is_breached = True
         else:
             resolution_sla_status = "Resolved within SLA"
@@ -427,17 +325,14 @@ def get_sla_summary(complaint: Complaint) -> dict:
             delta = (complaint.sla_deadline - now).total_seconds()
             hours_remaining = round(delta / 3600.0, 2)
             if hours_remaining > 0:
-                h_int = int(hours_remaining)
-                m_int = int((hours_remaining - h_int) * 60)
-                time_remaining_str = f"{h_int}h {m_int}m left" if h_int > 0 else f"{m_int}m left"
+                time_remaining_str = f"{duration_text(hours_remaining)} left"
                 if (complaint.sla_status or sla_status_val) == "Warning":
                     resolution_sla_status = "Approaching SLA"
                 else:
                     resolution_sla_status = "On Track"
                 is_breached = False
             else:
-                overdue = round(abs(hours_remaining), 1)
-                time_remaining_str = f"Breached by {overdue}h"
+                time_remaining_str = f"{duration_text(hours_remaining)} overdue"
                 resolution_sla_status = "SLA Breached"
                 is_breached = True
         else:
@@ -498,7 +393,7 @@ def get_sla_summary(complaint: Complaint) -> dict:
             else:
                 response_sla_status = "Breached Response SLA"
                 r_overdue = round((responded_time - resp_deadline).total_seconds() / 3600.0, 1)
-                response_time_remaining_str = f"Responded after breach (+{max(0.1, r_overdue)}h)"
+                response_time_remaining_str = f"Responded {duration_text(r_overdue)} late"
                 response_is_breached = True
                 response_hours_remaining = -r_overdue
         else:
@@ -512,14 +407,11 @@ def get_sla_summary(complaint: Complaint) -> dict:
             delta_r = (resp_deadline - now).total_seconds()
             response_hours_remaining = round(delta_r / 3600.0, 2)
             if response_hours_remaining > 0:
-                rh_int = int(response_hours_remaining)
-                rm_int = int((response_hours_remaining - rh_int) * 60)
-                response_time_remaining_str = f"{rh_int}h {rm_int}m left to respond" if rh_int > 0 else f"{rm_int}m left to respond"
+                response_time_remaining_str = f"{duration_text(response_hours_remaining)} left to respond"
                 response_sla_status = "Pending Response"
                 response_is_breached = False
             else:
-                r_overdue = round(abs(response_hours_remaining), 1)
-                response_time_remaining_str = f"Response Breached by {r_overdue}h"
+                response_time_remaining_str = f"Response {duration_text(response_hours_remaining)} overdue"
                 response_sla_status = "Breached Response SLA"
                 response_is_breached = True
         else:

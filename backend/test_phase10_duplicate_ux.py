@@ -352,9 +352,9 @@ def _execute_scenarios():
         # Scenario 9: Existing officer workflow operates ONLY on parent
         # ─────────────────────────────────────────────────────────────────────
         print("\n[Scenario 9] Testing that officer caseload operates only on parent complaint...")
-        officer_complaints_res = client.get("/api/v1/complaints", headers=assigned_headers)
+        officer_complaints_res = client.get("/api/v1/complaints?page_size=100", headers=assigned_headers)
         assert officer_complaints_res.status_code == 200
-        off_complaint_ids = [c["id"] for c in officer_complaints_res.json()]
+        off_complaint_ids = [c["id"] for c in officer_complaints_res.json()["items"]]
 
         assert parent_id in off_complaint_ids, f"Parent #{parent_id} should be in officer complaints"
         assert child_id not in off_complaint_ids, f"Child #{child_id} must NOT be in officer caseload"

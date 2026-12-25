@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List
+from typing import Dict, List, Optional
 from datetime import datetime
 
 class ComplaintImageResponse(BaseModel):
@@ -176,8 +176,41 @@ class ComplaintResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class ComplaintListItem(BaseModel):
+    id: int
+    category_name: str
+    department_name: str
+    description: Optional[str] = None
+    location_address: Optional[str] = None
+    status: str
+    priority: str
+    impact_count: int
+    is_duplicate: bool
+    citizen_verified: Optional[bool] = None
+    created_at: datetime
+    sla_summary: SLASummaryResponse
+
+class ComplaintListResponse(BaseModel):
+    items: List[ComplaintListItem]
+    total: int
+    page: int
+    page_size: int
+    counts: Dict[str, int]          # complaints per tab
+
+class NearbyComplaint(BaseModel):
+    """What the neighbourhood map shows: the issue, never who reported it."""
+    id: int
+    location_latitude: float
+    location_longitude: float
+    category_name: str
+    status: str
+    priority: str
+    impact_count: Optional[int] = 1
+    created_at: datetime
+
 class DuplicateWarningResponse(BaseModel):
     is_duplicate: bool
+    possible_duplicate: bool = False  # similar and close by, but only the citizen can tell
     duplicate_of_id: Optional[int] = None
     parent_complaint_id: Optional[int] = None
     similarity_score: float
@@ -190,6 +223,10 @@ class DuplicateWarningResponse(BaseModel):
 class ComplaintStatusUpdate(BaseModel):
     status: str  # Accepted, In Progress, Resolved, Closed, Reopened
     remarks: Optional[str] = None
+
+class NotificationListResponse(BaseModel):
+    items: List["NotificationResponse"]
+    unread: int
 
 class NotificationResponse(BaseModel):
     id: int

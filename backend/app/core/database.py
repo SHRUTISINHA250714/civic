@@ -1,6 +1,6 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
-from .config import settings
+from .config import ON_VERCEL, settings
 
 import time
 import logging
@@ -13,9 +13,10 @@ engine = create_engine(
     settings.SQLALCHEMY_DATABASE_URI,
     # pool_pre_ping checks connection health before executing commands (critical for serverless DBs like Neon)
     pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10,
-    pool_recycle=60,  # Recycle connections every 60s to prevent stale serverless pooler drops
+    # Hosted, many small instances share the database, so each keeps few connections.
+    pool_size=2 if ON_VERCEL else 5,
+    max_overflow=4 if ON_VERCEL else 10,
+    pool_recycle=240,  # Neon sleeps after 5 idle minutes and drops its connections
     connect_args={
         "connect_timeout": 15,
         "keepalives": 1,

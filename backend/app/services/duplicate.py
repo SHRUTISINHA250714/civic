@@ -1,10 +1,11 @@
 import math
 import logging
-from typing import Tuple, Optional, Any, List, Dict
+from typing import Any, List, Optional
 from sqlalchemy.orm import Session
-from sentence_transformers import util
-from backend.app.models.complaint import Complaint
-from backend.app.services.ai import encoder_model, translate_text
+import numpy as np
+from backend.app.models.complaint import Complaint, ComplaintCategory
+from backend.app.services.ai import translate_text
+from backend.app.services.onnx_models import encoder_model, util
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,49 @@ def compute_image_score(hamming_dist: Optional[int], desc_score: float) -> float
     hash_based_score = max(0.0, 1.0 - (hamming_dist / 16.0))
     return max(hash_based_score, desc_score)
 
+# Categories that describe the same problem. Two neighbours reporting one pothole as "Pothole" and
+# "Potholes & Damaged Roads" must still be matched.
+SAME_ISSUE = [
+    {"Potholes & Damaged Roads", "Pothole", "Road Damage"},
+    {"Damaged Streetlights", "Streetlight", "Streetlight Power Supply Fault"},
+    {"Tree Fall & Dangerous Branches", "Tree Fall"},
+    {"Garbage Not Collected", "Irregular Garbage Collection", "Overflowing Garbage Bins & Blackspots", "Garbage",
+     "Illegal Roadside Waste Dumping", "Illegal Dumping", "Foul Smell & Waste Health Hazard"},
+    {"Sewage Overflow & Gutter Water", "Sewage Overflow", "Blocked Sewer Line & Manhole Overflow"},
+    {"Water Pipeline Burst & Leakage", "Water Leakage"},
+    {"Power Outage & Blackout", "Power Outage", "Frequent Power Cuts"},
+    {"Damaged Electric Poles & Broken Wires", "Exposed Wires & Electrical Hazards", "Fallen Electric Wire"},
+    {"Stray Animal & Dead Animal Removal", "Dead Animal Waste on Road"},
+]
+
+
+def related_category_ids(db: Session, category_id: int) -> List[int]:
+    names = dict(db.query(ComplaintCategory.id, ComplaintCategory.name).all())
+    group = next((g for g in SAME_ISSUE if names.get(category_id) in g), set())
+    return [category_id] + [i for i, name in names.items() if name in group and i != category_id]
+
+
+# Different wordings of one problem score 0.53-0.87 on description alone; unrelated problems nearly
+# always stay under 0.5. Above this the citizen is asked; linking without asking needs far more.
+ASK_CITIZEN_ABOVE = 0.50
+
+
+def store_embedding(complaint: Complaint) -> None:
+    if encoder_model and (complaint.description or "").strip():
+        complaint.embedding = np.asarray(encoder_model.encode(complaint.description), dtype=np.float16).tobytes()
+
+
+def _embedding_of(candidate: Complaint, text: str):
+    """The stored vector; older complaints without one get it computed and saved the first time."""
+    stored = candidate.embedding
+    if isinstance(stored, bytes) and text == candidate.description:
+        return np.frombuffer(stored, dtype=np.float16)
+    vector = encoder_model.encode(text)
+    if isinstance(candidate, Complaint) and text == candidate.description:
+        candidate.embedding = np.asarray(vector, dtype=np.float16).tobytes()
+    return vector
+
+
 def check_duplicate_complaint(
     db: Session,
     latitude: float,
@@ -116,7 +160,7 @@ def check_duplicate_complaint(
     delta = 0.003
     
     candidates = db.query(Complaint).filter(
-        Complaint.category_id == category_id,
+        Complaint.category_id.in_(related_category_ids(db, category_id)),
         Complaint.status.in_(["Registered", "Accepted", "In Progress", "Reopened"]),
         Complaint.location_latitude.between(latitude - delta, latitude + delta),
         Complaint.location_longitude.between(longitude - delta, longitude + delta),
@@ -130,7 +174,7 @@ def check_duplicate_complaint(
         
     # Get embedding for the new complaint using translated English text
     if encoder_model and translated_input.strip():
-        new_embedding = encoder_model.encode(translated_input, convert_to_tensor=True)
+        new_embedding = encoder_model.encode(translated_input)
     else:
         new_embedding = None
         
@@ -158,8 +202,7 @@ def check_duplicate_complaint(
 
         desc_score = 0.0
         if encoder_model and new_embedding is not None and candidate_text.strip():
-            cand_embedding = encoder_model.encode(candidate_text, convert_to_tensor=True)
-            cos_score = util.cos_sim(new_embedding, cand_embedding)[0][0].item()
+            cos_score = util.cos_sim(new_embedding, _embedding_of(candidate, candidate_text))[0][0].item()
             cos_score = max(0.0, min(1.0, cos_score))
 
             kw1 = extract_civic_keywords(translated_input)
@@ -238,6 +281,7 @@ def check_duplicate_complaint(
             return False, None, max_similarity, "INCONCLUSIVE_REVIEW", {
                 "candidate_id": best_match_id,
                 "score": max_similarity,
+                "desc_score": round(best_desc_score, 3),
                 "reason": f"Borderline similarity with nearby Complaint #{best_match_id}. Created separate complaint for manual audit.",
             }
         return False, None, max_similarity

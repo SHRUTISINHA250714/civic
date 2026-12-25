@@ -7,7 +7,10 @@ import random
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-BASE_URL = "http://127.0.0.1:8000/api/v1"
+import os
+import time
+from test_helpers import get_test_image_bytes
+BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000/api/v1")
 
 def test_multilingual_duplicate_detection():
     print("=" * 75)
@@ -30,7 +33,7 @@ def test_multilingual_duplicate_detection():
     lon = round(77.6408 + offset, 6)
 
     # Dummy image header
-    dummy_img = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xd9'
+    dummy_img = get_test_image_bytes(seed=int(time.time()))
 
     # 2. File Complaint #1 in ENGLISH
     english_text = "Dangerous open pothole and severe road crater near Indiranagar 100ft road causing heavy traffic hazard"
@@ -41,6 +44,7 @@ def test_multilingual_duplicate_detection():
     data1 = {
         "description": english_text,
         "language": "English",
+        "confirm_mismatch": "true",
         "location_latitude": lat,
         "location_longitude": lon,
         "location_address": "Indiranagar 100ft Road, Bengaluru"
@@ -67,6 +71,7 @@ def test_multilingual_duplicate_detection():
     data2 = {
         "description": kannada_text,
         "language": "Kannada",
+        "confirm_mismatch": "true",
         "location_latitude": lat2,
         "location_longitude": lon2,
         "location_address": "Indiranagar 100ft Road, Bengaluru"

@@ -1,5 +1,5 @@
 import re
-from typing import Optional, Dict, Any, Tuple, List
+from typing import Any, Dict, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from backend.app.models.user import User, Officer
@@ -123,6 +123,11 @@ SECONDARY_COORDINATION_RULES: Dict[str, Dict[str, str]] = {
 }
 
 
+WATER_BEING_WASTED = re.compile(
+    r"water\b.{0,30}\b(?:going to waste|wasting|(?:is |being |getting )wasted)|\b(?:wasting|wastage of) (?:drinking |clean )?water"
+)
+
+
 def resolve_department_routing(
     text: str,
     location_address: Optional[str] = None
@@ -155,7 +160,6 @@ def resolve_department_routing(
         }
 
     text_lower = text.lower()
-    loc_lower = (location_address or "").lower()
 
     # ─────────────────────────────────────────────────────────────────────────
     # 0. Emergency Conflicting Signals Check (Cross-Department Multi-Incident)
@@ -194,6 +198,22 @@ def resolve_department_routing(
             "is_conflict": True,
             "needs_manual_review": True,
             "routing_reason": "Conflicting multi-department emergency signals detected across unrelated civic domains. Routed for manual operational review."
+        }
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # 0.5 Wordings the keyword rules below would misread
+    # ─────────────────────────────────────────────────────────────────────────
+    misread = None
+    if WATER_BEING_WASTED.search(text_lower):  # "waste" here is a verb, not garbage
+        misread = ("Water Pipeline Burst & Leakage", "BWSSB", "Drinking water running to waste routed to BWSSB.")
+    elif any(w in text_lower for w in ["electrical box", "electric box", "junction box"]):
+        misread = ("Exposed Wires & Electrical Hazards", "BESCOM", "Exposed electrical equipment routed to BESCOM.")
+    elif "mosquito" in text_lower and any(w in text_lower for w in ["fogging", "stagnant", "standing water", "rain water"]):
+        misread = ("Blocked Stormwater Drains & Waterlogging", "BBMP", "Stagnant water breeding mosquitoes routed to BBMP.")
+    if misread:
+        return {
+            "category_name": misread[0], "agency": misread[1], "confidence": 0.95, "secondary_agency": None,
+            "coordination_reason": None, "is_conflict": False, "needs_manual_review": False, "routing_reason": misread[2],
         }
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -868,18 +888,13 @@ def assign_officer_to_complaint(db: Session, complaint: Complaint) -> Optional[O
         return None
 
     # Calculate load (active complaints) for each officer
-    # Active statuses: Registered, Accepted, In Progress
-    officer_loads = {}
-    for officer in officers:
-        active_count = db.query(func.count(Complaint.id)).filter(
-            Complaint.assigned_officer_id == officer.id,
-            Complaint.status.in_(["Registered", "Accepted", "In Progress"])
-        ).scalar()
-        officer_loads[officer.id] = (active_count, officer)
-
-    # Find officer with the minimum load
-    best_officer_id = min(officer_loads, key=lambda k: officer_loads[k][0])
-    best_officer = officer_loads[best_officer_id][1]
+    loads = dict(
+        db.query(Complaint.assigned_officer_id, func.count(Complaint.id)).filter(
+            Complaint.assigned_officer_id.in_([o.id for o in officers]),
+            Complaint.status.in_(["Registered", "Accepted", "In Progress", "Reopened"]),
+        ).group_by(Complaint.assigned_officer_id).all()
+    )
+    best_officer = min(officers, key=lambda o: loads.get(o.id, 0))
 
     # Assign officer to complaint
     complaint.assigned_officer_id = best_officer.id

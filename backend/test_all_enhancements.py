@@ -1,6 +1,6 @@
 """
 Comprehensive Validation & Regression Test Suite for:
-1. AI-powered image-text complaint verification with Hugging Face Qwen2.5-VL & Gemini.
+1. AI-powered image-text complaint verification with Groq & Gemini.
 2. Officer Dashboard citizen proof image aggregation and audio partial content streaming (HTTP 206).
 3. Structured output format (verdict in MATCH, MISMATCH, UNCERTAIN).
 4. Edge cases: Blurry image (UNCERTAIN), Indoor monitor (MISMATCH), Mismatched categories (MISMATCH), Matching (MATCH).
@@ -31,12 +31,10 @@ if ROOT_DIR not in sys.path:
 from fastapi.testclient import TestClient
 from backend.app.main import app
 from backend.app.core.config import settings
-from backend.app.services.qwen_vision import (
-    build_verification_prompt, parse_model_response, encode_image_to_base64,
-    verify_with_qwen_vl, get_hf_token
-)
+from unittest.mock import patch
+from backend.app.services import ai_gateway
 from backend.app.services.evidence import (
-    compute_evidence_trust, evaluate_semantic_match, check_image_quality
+    ask_vision_model, check_image_quality
 )
 from backend.app.core.database import SessionLocal
 from backend.app.models.complaint import Complaint, ComplaintImage
@@ -66,36 +64,23 @@ def run_tests():
     print("=" * 80)
 
     # ─────────────────────────────────────────────────────────────────────────
-    # 1. Hugging Face Qwen2.5-VL Structured Parser & Prompt Contract
+    # 1. Vision model reply parsing
     # ─────────────────────────────────────────────────────────────────────────
-    print("\n[TEST 1] Qwen2.5-VL Structured Output Parser & Contract Validation...")
-    
-    # 1a: Valid JSON MATCH response
-    raw_match = '{"verdict": "MATCH", "detected_issue": "Pothole", "confidence": 0.95, "explanation": "Visible asphalt crater in road surface."}'
-    p_match = parse_model_response(raw_match, "Potholes & Damaged Roads")
-    assert p_match["verdict"] == "MATCH"
-    assert p_match["confidence"] == 0.95
-    assert "asphalt" in p_match["explanation"].lower()
-    print("  ✓ Parse JSON MATCH: PASSED")
-
-    # 1b: Valid JSON MISMATCH response
-    raw_mismatch = '```json\n{"verdict": "MISMATCH", "detected_issue": "Living Room Sofa", "confidence": 0.98, "explanation": "Photo displays indoor furniture, not civic infrastructure."}\n```'
-    p_mismatch = parse_model_response(raw_mismatch, "Potholes & Damaged Roads")
-    assert p_mismatch["verdict"] == "MISMATCH"
-    assert p_mismatch["confidence"] == 0.98
-    print("  ✓ Parse Markdown Codeblock JSON MISMATCH: PASSED")
-
-    # 1c: Valid JSON UNCERTAIN response
-    raw_uncertain = '{"verdict": "UNCERTAIN", "detected_issue": "Blurry scene", "confidence": 0.40, "explanation": "Image is out of focus."}'
-    p_uncertain = parse_model_response(raw_uncertain, "Streetlights & Dark Spots")
-    assert p_uncertain["verdict"] == "UNCERTAIN"
-    assert p_uncertain["confidence"] == 0.40
-    print("  ✓ Parse JSON UNCERTAIN: PASSED")
-
-    # 1d: Token safety check
-    hf_token = get_hf_token()
-    assert hf_token is not None, "HF token should be loaded from .env"
-    print(f"  ✓ HF Token retrieved securely from .env (Length: {len(hf_token)} chars).")
+    print("\n[TEST 1] Vision reply parsing...")
+    photo = create_noisy_image("vision_reply.jpg")
+    replies = [
+        ('{"verdict": "MATCH", "detected_issue": "Pothole", "confidence": 0.95, "explanation": "Asphalt crater."}', "MATCH", 0.95),
+        ('```json\n{"verdict": "MISMATCH", "detected_issue": "Sofa", "confidence": 0.98, "explanation": "Indoor furniture."}\n```', "MISMATCH", 0.98),
+        ('{"verdict": "UNCERTAIN", "detected_issue": "Blurry scene", "confidence": 0.40, "explanation": "Out of focus."}', "UNCERTAIN", 0.40),
+    ]
+    for number, (text, verdict, confidence) in enumerate(replies):
+        with patch("backend.app.services.evidence.ai_gateway.look_at_photo",
+                   return_value=ai_gateway.Result(text, "test")) as look:
+            parsed = ask_vision_model(photo, "Potholes & Damaged Roads", f"case {number}")
+            assert parsed[:2] == (verdict, confidence), parsed
+            assert ask_vision_model(photo, "Potholes & Damaged Roads", f"case {number}") == parsed
+            assert look.call_count == 1, "The second check of the same photo must come from the cache"
+        print(f"  ✓ {verdict}: PASSED")
 
     # ─────────────────────────────────────────────────────────────────────────
     # 2. Image Quality & Blurriness Detection (UNCERTAIN verdict trigger)
@@ -234,9 +219,10 @@ def run_tests():
     off_token = login_off.json()["access_token"]
     officer_headers = {"Authorization": f"Bearer {off_token}"}
 
-    complaints_res = client.get("/api/v1/complaints", headers=officer_headers)
+    complaints_res = client.get("/api/v1/complaints?page_size=10", headers=officer_headers)
     assert complaints_res.status_code == 200
-    complaints = complaints_res.json()
+    complaints = [client.get(f"/api/v1/complaints/{c['id']}", headers=officer_headers).json()
+                  for c in complaints_res.json()["items"]]
     print(f"  ✓ Officer fetched {len(complaints)} complaints.")
     
     # Check that complaints with images serialize with valid image_url

@@ -1,6 +1,6 @@
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, Float, ForeignKey, JSON, Text
-from sqlalchemy.orm import relationship
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Float, ForeignKey, Index, LargeBinary, Text
+from sqlalchemy.orm import deferred, relationship
 from backend.app.core.database import Base
 
 class ComplaintCategory(Base):
@@ -20,6 +20,9 @@ class ComplaintCategory(Base):
 class SLAPolicy(Base):
     """SLA resolution & response time policies per category & priority."""
     __tablename__ = "sla_policies"
+    __table_args__ = (
+        Index("ix_sla_policies_category_priority", "category_id", "priority"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     category_id = Column(Integer, ForeignKey("complaint_categories.id"), nullable=False)
@@ -33,6 +36,14 @@ class SLAPolicy(Base):
 
 class Complaint(Base):
     __tablename__ = "complaints"
+    __table_args__ = (
+        Index("ix_complaints_citizen_created", "citizen_id", "created_at"),
+        Index("ix_complaints_officer_status", "assigned_officer_id", "status"),
+        Index("ix_complaints_category_status", "category_id", "status"),
+        Index("ix_complaints_status_created", "status", "created_at"),
+        Index("ix_complaints_location", "location_latitude", "location_longitude"),
+        Index("ix_complaints_duplicate_of", "duplicate_of_complaint_id"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     citizen_id = Column(Integer, ForeignKey("users.id"), nullable=False)
@@ -75,6 +86,10 @@ class Complaint(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
+    # Sentence embedding of `description` (float16 bytes), so duplicate checks compare stored
+    # vectors instead of re-encoding every nearby complaint. Loaded only when asked for.
+    embedding = deferred(Column(LargeBinary, nullable=True))
+
     citizen = relationship("User", back_populates="complaints", foreign_keys=[citizen_id])
     category = relationship("ComplaintCategory", back_populates="complaints")
     assigned_officer = relationship("Officer", back_populates="assigned_complaints")
@@ -95,6 +110,9 @@ class Complaint(Base):
 
 class ComplaintImage(Base):
     __tablename__ = "complaint_images"
+    __table_args__ = (
+        Index("ix_complaint_images_complaint", "complaint_id"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     complaint_id = Column(Integer, ForeignKey("complaints.id"), nullable=False)
@@ -111,6 +129,9 @@ class ComplaintImage(Base):
 
 class ComplaintStatusHistory(Base):
     __tablename__ = "complaint_status_history"
+    __table_args__ = (
+        Index("ix_complaint_status_history_complaint", "complaint_id"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     complaint_id = Column(Integer, ForeignKey("complaints.id"), nullable=False)
@@ -196,6 +217,10 @@ class DuplicateComplaintMapping(Base):
 
 class Notification(Base):
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index("ix_notifications_user_created", "user_id", "created_at"),
+        Index("ix_notifications_complaint", "complaint_id"),
+    )
     
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)

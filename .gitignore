@@ -21,7 +21,6 @@ ENV/
 env.bak/
 venv.bak/
 pyvenv.cfg
-.python-version
 
 # ── Python Bytecode & Cache ───────────────────────────────────────────────────
 __pycache__/
@@ -87,6 +86,11 @@ runs/
 wandb/
 backend/app/ml_models/*
 !backend/app/ml_models/.gitkeep
+# The app needs these at run time
+!backend/app/ml_models/minilm.onnx
+!backend/app/ml_models/minilm-tokenizer.json
+!backend/app/ml_models/civic_yolo11n.onnx
+!backend/app/ml_models/grievance_history.json
 
 # ── Project Datasets & Tabular Dumps ──────────────────────────────────────────
 *.csv
@@ -131,3 +135,6 @@ logs/
 Thumbs.db
 Desktop.ini
 ehthumbs.db
+
+# ── Database backups (contain personal data) ─────────────────────────────────
+backups/

@@ -7,6 +7,8 @@ from backend.app.models.complaint import (
     Notification
 )
 
+from backend.app.models.system import MediaFile, RateLimit, ScheduledJob
+
 # Export all models and Base for database creation
 __all__ = [
     "Base",
@@ -20,5 +22,8 @@ __all__ = [
     "ComplaintStatusHistory",
     "AIPrediction",
     "DuplicateComplaintMapping",
-    "Notification"
+    "Notification",
+    "MediaFile",
+    "RateLimit",
+    "ScheduledJob",
 ]

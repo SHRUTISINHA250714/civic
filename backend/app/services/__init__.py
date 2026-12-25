@@ -1,3 +1,4 @@
+from backend.app.services import storage
 from backend.app.services.ai import (
     translate_text, classify_complaint, classify_complaint_structured, predict_priority,
     verify_image, get_detected_objects, transcribe_audio, CATEGORIES
@@ -16,6 +17,7 @@ from backend.app.services.sla import (
 )
 
 __all__ = [
+    "storage",
     "translate_text",
     "classify_complaint",
     "classify_complaint_structured",

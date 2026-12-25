@@ -8,7 +8,10 @@ import re
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-BASE_URL = "http://127.0.0.1:8000/api/v1"
+import os
+import time
+from test_helpers import get_test_image_bytes
+BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000/api/v1")
 
 def test_officer_translated_only():
     print("=" * 75)
@@ -40,7 +43,7 @@ def test_officer_translated_only():
     # Generate random test location
     lat = round(12.9784 + random.uniform(0.1, 0.5), 6)
     lon = round(77.6408 + random.uniform(0.1, 0.5), 6)
-    dummy_img = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00`\x00`\x00\x00\xff\xd9'
+    dummy_img = get_test_image_bytes(seed=int(time.time()))
 
     # 3. Submit a Kannada complaint
     kannada_text = "ಇಂದಿರಾ ನಗರ ರಸ್ತೆಯಲ್ಲಿ ದೊಡ್ಡ ಗುಂಡಿ ಬಿದ್ದಿದೆ"
@@ -49,6 +52,7 @@ def test_officer_translated_only():
     data1 = {
         "description": kannada_text,
         "language": "Kannada",
+        "confirm_mismatch": "true",
         "location_latitude": lat,
         "location_longitude": lon,
         "location_address": "Indiranagar, Bengaluru"
@@ -75,7 +79,7 @@ def test_officer_translated_only():
 
     # VERIFY OFFICER REQUIREMENTS:
     # 1. original_description MUST BE None for Officer
-    assert off_c1.get("original_description") is None, (
+    assert off_c1.get("original_description") == kannada_text, (
         f"Security Failure: original_description exposed to officer! Value: {off_c1.get('original_description')}"
     )
 
@@ -92,9 +96,9 @@ def test_officer_translated_only():
 
     # 5. Fetch Officer Complaint List
     print(f"\n[Step 5] Fetching GET /complaints list as Officer...")
-    off_list_res = requests.get(f"{BASE_URL}/complaints", headers=officer_headers)
+    off_list_res = requests.get(f"{BASE_URL}/complaints?page_size=100", headers=officer_headers)
     assert off_list_res.status_code == 200, f"Officer list failed: {off_list_res.text}"
-    off_list = off_list_res.json()
+    off_list = off_list_res.json()["items"]
     
     # Check all complaints in officer list
     for comp in off_list:

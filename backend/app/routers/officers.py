@@ -1,12 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from typing import List, Dict, Any
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
+from typing import Dict, List
 
 from backend.app.core.database import get_db
 from backend.app.models.user import User, Officer, Role
 from backend.app.models.department import Department
 from backend.app.models.complaint import ComplaintCategory
-from backend.app.schemas.user import OfficerResponse, UserResponse
+from backend.app.core.security import get_password_hash
+from backend.app.schemas.user import OfficerCreate, OfficerResponse, UserResponse
 from backend.app.schemas.department import DepartmentResponse, ComplaintCategoryResponse, RoutingRuleUpdate
 from backend.app.routers.deps import get_current_admin
 
@@ -18,7 +20,7 @@ def list_departments(db: Session = Depends(get_db), current_user: User = Depends
 
 @router.get("/categories", response_model=List[ComplaintCategoryResponse])
 def list_categories(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin)):
-    categories = db.query(ComplaintCategory).all()
+    categories = db.query(ComplaintCategory).options(joinedload(ComplaintCategory.department)).order_by(ComplaintCategory.name).all()
     res = []
     for cat in categories:
         res.append({
@@ -66,24 +68,37 @@ def update_routing_rule(
 
 @router.get("/officers", response_model=List[OfficerResponse])
 def list_officers(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin)):
-    officers = db.query(Officer).all()
-    res = []
-    for off in officers:
-        off_user = db.query(User).filter(User.id == off.user_id).first()
-        if off_user:
-            res.append({
-                "id": off.id,
-                "user_id": off.user_id,
-                "user": {
-                    "name": off_user.name,
-                    "email": off_user.email,
-                    "phone": off_user.phone
-                },
-                "department_id": off.department_id,
-                "department_name": off.department.name,
-                "status": off.status
-            })
-    return res
+    officers = db.query(Officer).options(joinedload(Officer.user), joinedload(Officer.department)).all()
+    return [_officer_response(off) for off in officers]
+
+
+def _officer_response(off: Officer) -> dict:
+    return {
+        "id": off.id,
+        "user_id": off.user_id,
+        "user": {"name": off.user.name, "email": off.user.email, "phone": off.user.phone},
+        "department_id": off.department_id,
+        "department_name": off.department.name,
+        "status": off.status,
+    }
+
+
+@router.post("/officers", response_model=OfficerResponse, status_code=201)
+def create_officer(officer_in: OfficerCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_admin)):
+    email = officer_in.email.strip().lower()
+    if db.query(User.id).filter(func.lower(User.email) == email).first():
+        raise HTTPException(status_code=400, detail="Email already registered")
+    if not db.get(Department, officer_in.department_id):
+        raise HTTPException(status_code=400, detail="Department not found")
+    user = User(
+        name=officer_in.name, email=email, phone=officer_in.phone, status="Active",
+        hashed_password=get_password_hash(officer_in.password),
+        role=db.query(Role).filter(Role.name == "Officer").one(),
+    )
+    officer = Officer(user=user, department_id=officer_in.department_id, status="On Duty")
+    db.add(officer)
+    db.commit()
+    return _officer_response(officer)
 
 @router.put("/officers/{id}/status")
 def update_officer_status(
@@ -106,7 +121,7 @@ def update_officer_status(
 
 @router.get("/citizens", response_model=List[UserResponse])
 def list_citizens(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin)):
-    return db.query(User).join(Role).filter(Role.name == "Citizen").all()
+    return db.query(User).options(joinedload(User.role)).join(Role).filter(Role.name == "Citizen").order_by(User.created_at.desc()).limit(500).all()
 
 @router.put("/citizens/{id}/status")
 def update_citizen_status(
