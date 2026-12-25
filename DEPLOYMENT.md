@@ -74,20 +74,11 @@ This value is built into the site, so redeploy after changing it. Do the same fo
 
 ## Updating the live site
 
-The two projects were deployed from the command line, so **pushing to GitHub does not update them yet**. Choose one:
+Both Vercel projects are connected to the GitHub repository, so every push to `main` goes live by itself. The website project has `frontend` as its root directory.
 
-- **Automatic:** in each Vercel project, open **Settings > Git** and connect the repository. For the website, also set the root directory to `frontend` under **Settings > Build and Deployment**. Every push to `main` then goes live.
-- **By hand**, from a clean copy of the repository, after `npx vercel login`:
+To set this up in another Vercel account, open **Settings > Git** in each project and connect the repository. To deploy by hand instead, open **Deployments** and choose **Redeploy**.
 
-  ```powershell
-  npx vercel link --project civicai-karnataka-api
-  npx vercel deploy --prod
-  cd frontend
-  npx vercel link --project civicai-karnataka
-  npx vercel deploy --prod
-  ```
-
-If the change includes a new file in `backend/alembic/versions`, run the migration from step 1 first.
+If the change includes a new file in `backend/alembic/versions`, run the migration from step 1 **before pushing**. The API stops working if its code is newer than the database.
 
 **Replacing a key:** change it in **Settings > Environment Variables** and in your own `.env`, then redeploy the API. A new `SECRET_KEY` signs everyone out.
 
