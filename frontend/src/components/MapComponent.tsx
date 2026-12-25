@@ -22,6 +22,7 @@ L.Marker.prototype.options.icon = DefaultIcon;
 const createStatusIcon = (status: string) => {
   let color = '#3B82F6'; // Registered - Blue
   if (status === 'Accepted') color = '#F59E0B'; // Orange
+  if (status === 'Reopened') color = '#DB2777'; // Pink
   if (status === 'In Progress') color = '#8B5CF6'; // Purple
   if (status === 'Resolved') color = '#10B981'; // Green
   if (status === 'Closed') color = '#6B7280'; // Gray
@@ -42,7 +43,7 @@ const createCurrentHotspotIcon = (intensity: number = 75) => {
   const html = `
     <div style="position:relative; width:${size}px; height:${size}px; display:flex; align-items:center; justify-content:center;">
       <span style="position:absolute; width:100%; height:100%; border-radius:50%; background:rgba(239, 68, 68, 0.35); animation:ping 1.5s cubic-bezier(0,0,0.2,1) infinite;"></span>
-      <span style="position:relative; width:${size-6}px; height:${size-6}px; border-radius:50%; background:#EF4444; border:2px solid white; color:white; font-size:10px; font-weight:bold; display:flex; align-items:center; justify-content:center; box-shadow:0 0 8px rgba(239,68,68,0.8);">🔥</span>
+      <span style="position:relative; width:${size-6}px; height:${size-6}px; border-radius:50%; background:#EF4444; border:2px solid white; color:white; font-size:10px; font-weight:bold; display:flex; align-items:center; justify-content:center; box-shadow:0 0 8px rgba(239,68,68,0.8);">!</span>
     </div>
   `;
   return L.divIcon({
@@ -53,13 +54,13 @@ const createCurrentHotspotIcon = (intensity: number = 75) => {
   });
 };
 
-// Helper to create Predicted Hotspot icons (ML radar/forecast)
-const createPredictedHotspotIcon = (risk: number = 75) => {
-  const size = Math.min(38, Math.max(24, Math.round(risk / 3)));
+// Wards receiving more complaints than a year earlier
+const createRisingWardIcon = () => {
+  const size = 26;
   const html = `
     <div style="position:relative; width:${size}px; height:${size}px; display:flex; align-items:center; justify-content:center;">
       <span style="position:absolute; width:100%; height:100%; border-radius:50%; background:rgba(99, 102, 241, 0.35); animation:pulse 2s cubic-bezier(0.4,0,0.6,1) infinite;"></span>
-      <span style="position:relative; width:${size-6}px; height:${size-6}px; border-radius:50%; background:#6366F1; border:2px solid white; color:white; font-size:10px; font-weight:bold; display:flex; align-items:center; justify-content:center; box-shadow:0 0 8px rgba(99,102,241,0.8);">⚡</span>
+      <span style="position:relative; width:${size-6}px; height:${size-6}px; border-radius:50%; background:#6366F1; border:2px solid white; color:white; font-size:10px; font-weight:bold; display:flex; align-items:center; justify-content:center; box-shadow:0 0 8px rgba(99,102,241,0.8);">↑</span>
     </div>
   `;
   return L.divIcon({
@@ -90,14 +91,11 @@ export interface HotspotMarker {
   longitude: number;
   type: 'current' | 'predicted';
   intensity_score?: number;
-  risk_score?: number;
-  risk_level?: string;
   active_complaint_count?: number;
   total_impact_count?: number;
   top_category?: string;
   department?: string;
-  predicted_surge?: number;
-  recommended_action?: string;
+  change_pct?: number;
 }
 
 export interface MapComponentProps {
@@ -122,9 +120,10 @@ function MapController({
   const map = useMap();
   
   // Center map when center coordinates change
+  const [lat, lon] = center;
   useEffect(() => {
-    map.setView(center, map.getZoom());
-  }, [center, map]);
+    map.setView([lat, lon], map.getZoom());
+  }, [lat, lon, map]);
 
   // Click handler for location selection
   useMapEvents({
@@ -156,8 +155,8 @@ export default function MapComponent({
 
   if (!isMounted) {
     return (
-      <div className="w-full h-full bg-slate-100 dark:bg-slate-800 animate-pulse flex items-center justify-center text-slate-500 rounded-xl">
-        Loading Map Engine...
+      <div className="w-full h-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-sm text-slate-500 rounded-xl">
+        Loading map
       </div>
     );
   }
@@ -189,7 +188,7 @@ export default function MapComponent({
         const isCurrent = h.type === 'current';
         const icon = isCurrent 
           ? createCurrentHotspotIcon(h.intensity_score || 75) 
-          : createPredictedHotspotIcon(h.risk_score || 75);
+          : createRisingWardIcon();
 
         return (
           <Marker
@@ -198,37 +197,18 @@ export default function MapComponent({
             icon={icon}
           >
             <Popup>
-              <div className="p-1.5 min-w-[210px] text-slate-800">
-                <div className="flex items-center justify-between mb-1">
-                  <span className={`text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded ${
-                    isCurrent ? 'bg-red-100 text-red-800' : 'bg-indigo-100 text-indigo-800'
-                  }`}>
-                    {isCurrent ? '🔥 Current Hotspot' : '⚡ Predicted Hotspot'}
-                  </span>
-                  <span className="text-[10px] font-bold text-slate-500">
-                    Score: {isCurrent ? h.intensity_score : h.risk_score}/100
-                  </span>
-                </div>
-                <h4 className="font-bold text-sm text-slate-900">{h.name} Ward</h4>
+              <div className="min-w-[200px] text-slate-700">
+                <p className="text-xs text-slate-500">{isCurrent ? 'Hotspot' : 'Ward to watch'}</p>
+                <h4 className="text-sm font-semibold text-slate-900">{h.name}</h4>
                 {isCurrent ? (
-                  <div className="mt-1 space-y-1 text-xs text-slate-600">
-                    <p className="font-semibold text-purple-700 bg-purple-50 px-1.5 py-0.5 rounded border border-purple-200">
-                      👥 Citizen Impact: {h.total_impact_count || 1} reports
-                    </p>
-                    <p>Active Issues: <span className="font-bold text-slate-800">{h.active_complaint_count || 0}</span></p>
-                    <p>Top Issue: <span className="font-semibold">{h.top_category || 'General'}</span> ({h.department || 'BBMP'})</p>
+                  <div className="mt-1 space-y-0.5 text-xs">
+                    <p>{h.active_complaint_count} open complaints from {h.total_impact_count} people</p>
+                    <p>Mostly {h.top_category} ({h.department})</p>
                   </div>
                 ) : (
-                  <div className="mt-1 space-y-1 text-xs text-slate-600">
-                    <p className="font-semibold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200">
-                      Surge Forecast: +{h.predicted_surge || 25}% weekly
-                    </p>
-                    <p>Primary Risk: <span className="font-bold text-slate-800">{h.top_category || 'Monsoon Flooding'}</span></p>
-                    {h.recommended_action && (
-                      <p className="text-[11px] italic text-slate-500 border-t border-slate-150 pt-1 mt-1">
-                        🎯 {h.recommended_action}
-                      </p>
-                    )}
+                  <div className="mt-1 space-y-0.5 text-xs">
+                    <p>{h.change_pct}% more complaints than a year earlier</p>
+                    <p>Mostly {h.top_category?.toLowerCase()}</p>
                   </div>
                 )}
               </div>
@@ -245,40 +225,12 @@ export default function MapComponent({
           icon={createStatusIcon(marker.status)}
         >
           <Popup>
-            <div className="p-1 dark:text-slate-800 min-w-[190px]">
-              <div className="flex items-center justify-between mb-1">
-                <h4 className="font-semibold text-sm">{marker.category}</h4>
-                <span className="text-[10px] font-mono text-slate-400">#{marker.id}</span>
-              </div>
-              <p className="text-xs text-slate-600 mb-1 line-clamp-2">{marker.title}</p>
-              
-              {/* Reported by X people (Phase 15 Requirement 10) */}
-              <div className="flex items-center gap-1.5 my-1.5 text-[11px] font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
-                <span>👥 Reported by {marker.impact_count || 1} {(marker.impact_count || 1) === 1 ? 'person' : 'people'}</span>
-              </div>
-
-              {marker.location_address && (
-                <p className="text-[10px] text-slate-500 truncate mb-1">
-                  📍 {marker.location_address}
-                </p>
-              )}
-
-              <div className="flex items-center justify-between mt-2 pt-1 border-t border-slate-100">
-                <span className="text-[10px] px-1.5 py-0.5 rounded-full font-medium" style={{
-                  backgroundColor: marker.status === 'Resolved' ? '#D1FAE5' : '#DBEAFE',
-                  color: marker.status === 'Resolved' ? '#065F46' : '#1E40AF'
-                }}>
-                  {marker.status}
-                </span>
-                {marker.priority && (
-                  <span className={`text-[10px] font-bold ${
-                    marker.priority === 'Critical' ? 'text-red-600' :
-                    marker.priority === 'High' ? 'text-amber-600' : 'text-blue-600'
-                  }`}>
-                    {marker.priority}
-                  </span>
-                )}
-              </div>
+            <div className="min-w-[190px] text-slate-700">
+              <p className="text-xs text-slate-500">#{marker.id} · {marker.status}{marker.priority ? ` · ${marker.priority}` : ''}</p>
+              <h4 className="text-sm font-semibold text-slate-900">{marker.category}</h4>
+              {marker.title !== marker.category && <p className="mt-1 line-clamp-2 text-xs">{marker.title}</p>}
+              <p className="mt-1 text-xs">Reported by {marker.impact_count || 1} {(marker.impact_count || 1) === 1 ? 'person' : 'people'}</p>
+              {marker.location_address && <p className="mt-0.5 truncate text-xs text-slate-500">{marker.location_address}</p>}
             </div>
           </Popup>
         </Marker>

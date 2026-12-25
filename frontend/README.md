@@ -10,7 +10,7 @@ The web frontend for the **CivicAI Karnataka Smart Civic Grievance Redressal Sys
   - Multilingual reporting (Kannada, English, Hinglish, Voice Audio Note).
   - Geolocation pin placement and live GPS coordinate capture.
   - Mandatory photographic evidence upload with client-side format/dimension validation.
-  - **AI-Powered Image-Text Pre-Verification**: Instant multimodal validation powered by Qwen2.5-VL / Gemini Vision with color-coded feedback (`MATCH`, `MISMATCH` blocking, `UNCERTAIN` clarification or manual review flag) and anti-duplicate submission locking.
+  - **AI-Powered Image-Text Pre-Verification**: Instant multimodal validation powered by Groq / Gemini vision models with color-coded feedback (`MATCH`, `MISMATCH` blocking, `UNCERTAIN` clarification or manual review flag) and anti-duplicate submission locking.
   - Multi-factor duplicate prevention and display of *"Reported by X people"*.
   - Citizen resolution proof inspection and 1-click closure (1–5 star rating) or reopen feedback loop.
   - Evidence trust badge display (`VERIFIED`, `PARTIALLY_VERIFIED`, `MANUAL_REVIEW`, `SUSPICIOUS`, `REJECTED`).

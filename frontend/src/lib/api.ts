@@ -1,30 +1,26 @@
-const API_BASE = "http://127.0.0.1:8000/api/v1";
-
 /**
- * Resolves a media file path or URL to an absolute stream URL.
- * Automatically targets the dedicated media-stream endpoint with range request support
- * and fallback to direct static upload path.
+ * Backend origin. Set NEXT_PUBLIC_API_URL in the hosting environment
+ * (e.g. https://api.example.com). Falls back to the local FastAPI dev server.
  */
+export const API_ORIGIN = (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
+const API_BASE = `${API_ORIGIN}/api/v1`;
+
+const isAbsolute = (url: string) => url.startsWith("http://") || url.startsWith("https://");
+
+/** Media URL served through the range-enabled streaming endpoint (images, audio). */
 export function getMediaUrl(url: string | null | undefined): string {
   if (!url) return "";
-  if (url.startsWith("http://") || url.startsWith("https://")) return url;
-
+  if (isAbsolute(url)) return url;
   const cleanPath = url.startsWith("/") ? url.slice(1) : url;
-  const backendHost = (typeof window !== "undefined" && window.location.hostname && window.location.hostname !== "localhost")
-    ? `http://${window.location.hostname}:8000`
-    : "http://127.0.0.1:8000";
-
-  return `${backendHost}/api/v1/complaints/media-stream/${cleanPath}`;
+  return `${API_ORIGIN}/api/v1/complaints/media-stream/${cleanPath}`;
 }
 
+/** Direct static-file URL, used as a fallback when the streaming endpoint fails. */
 export function getDirectStaticUrl(url: string | null | undefined): string {
   if (!url) return "";
-  if (url.startsWith("http://") || url.startsWith("https://")) return url;
+  if (isAbsolute(url)) return url;
   const cleanPath = url.startsWith("/") ? url.slice(1) : url;
-  const backendHost = (typeof window !== "undefined" && window.location.hostname && window.location.hostname !== "localhost")
-    ? `http://${window.location.hostname}:8000`
-    : "http://127.0.0.1:8000";
-  return `${backendHost}/${cleanPath.startsWith("static/") ? cleanPath : "static/" + cleanPath}`;
+  return `${API_ORIGIN}/${cleanPath.startsWith("static/") ? cleanPath : "static/" + cleanPath}`;
 }
 
 // Token storage helpers with localStorage & sessionStorage redundancy
@@ -43,7 +39,7 @@ export const tokenStorage = {
     if (typeof window !== "undefined") {
       try {
         return localStorage.getItem("civic_token") || sessionStorage.getItem("civic_token");
-      } catch (e) {
+      } catch {
         return null;
       }
     }
@@ -75,7 +71,7 @@ export const tokenStorage = {
       try {
         const user = localStorage.getItem("civic_user") || sessionStorage.getItem("civic_user");
         return user ? JSON.parse(user) : null;
-      } catch (e) {
+      } catch {
         return null;
       }
     }
@@ -85,7 +81,7 @@ export const tokenStorage = {
     const token = tokenStorage.getToken();
     if (!token) return null;
     
-    let user = tokenStorage.getUserInfo();
+    const user = tokenStorage.getUserInfo();
     if (user && (!expectedRole || user.role?.toLowerCase() === expectedRole.toLowerCase())) {
       return user;
     }
@@ -114,6 +110,17 @@ export const tokenStorage = {
   }
 };
 
+async function errorMessage(response: Response): Promise<string> {
+  if (response.status === 413) return "The files are too large. Please use a smaller photo or a shorter recording.";
+  const { detail } = await response.json().catch(() => ({ detail: null }));
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail) && detail[0]?.msg) {
+    const field = String(detail[0].loc?.at(-1) ?? "").replace(/_/g, " ");
+    return `${field ? field[0].toUpperCase() + field.slice(1) + ": " : ""}${detail[0].msg}`;
+  }
+  return `Something went wrong on the server (${response.status}). Please try again.`;
+}
+
 // Generic fetch wrapper with auth header
 async function apiFetch(endpoint: string, options: RequestInit = {}) {
   const token = tokenStorage.getToken();
@@ -131,15 +138,20 @@ async function apiFetch(endpoint: string, options: RequestInit = {}) {
   try {
     const response = await fetch(`${API_BASE}${endpoint}`, config);
     
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.detail || `Server returned error ${response.status}`);
+    if (response.status === 401 && token) {
+      // The session has ended: sign in again rather than showing errors everywhere.
+      tokenStorage.clearToken();
+      window.location.assign("/login?expired=1");
+      throw new Error("Your session has ended. Please sign in again.");
     }
-    
+    if (!response.ok) {
+      throw new Error(await errorMessage(response));
+    }
+
     return await response.json();
   } catch (err: any) {
     if (err.name === "TypeError" || err.message === "Failed to fetch") {
-      throw new Error("Unable to connect to backend server at http://127.0.0.1:8000. Please ensure the backend FastAPI service is running.");
+      throw new Error("Unable to reach the server. Please check your connection and try again.");
     }
     throw err;
   }
@@ -163,8 +175,7 @@ export const api = {
       });
       
       if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.detail || "Authentication failed");
+        throw new Error(await errorMessage(response));
       }
       
       const data = await response.json();
@@ -178,7 +189,7 @@ export const api = {
       return data;
     } catch (err: any) {
       if (err.name === "TypeError" || err.message === "Failed to fetch") {
-        throw new Error("Unable to connect to backend server at http://127.0.0.1:8000. Please ensure the backend FastAPI service is running.");
+        throw new Error("Unable to reach the server. Please check your connection and try again.");
       }
       throw err;
     }
@@ -231,16 +242,20 @@ export const api = {
     });
   },
   
-  getComplaints: async (params?: { status?: string; category_id?: number; priority?: string }) => {
-    let url = "/complaints";
-    const query = [];
-    if (params?.status) query.push(`status_filter=${params.status}`);
-    if (params?.category_id) query.push(`category_id=${params.category_id}`);
-    if (params?.priority) query.push(`priority=${params.priority}`);
-    if (query.length > 0) url += `?${query.join("&")}`;
-    return apiFetch(url);
+  /** Speech to text. Returns { text, ok, message }. */
+  transcribe: async (audio: File) => {
+    const fd = new FormData();
+    fd.append("audio_file", audio);
+    return apiFetch("/complaints/transcribe", { method: "POST", body: fd });
   },
-  
+
+  /** One page of light rows plus the number of complaints under each tab. */
+  getComplaints: async (params: { tab?: string; search?: string; page?: number; page_size?: number } = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) if (value) query.set(key, String(value));
+    return apiFetch(`/complaints?${query}`);
+  },
+
   getNearbyComplaints: async (lat: number, lon: number, radius = 1000) => {
     return apiFetch(`/complaints/nearby?latitude=${lat}&longitude=${lon}&radius_meters=${radius}`);
   },
@@ -275,11 +290,6 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(data)
     });
-  },
-
-  /** Get the multimodal evidence trust breakdown for a complaint */
-  getComplaintEvidence: async (id: number) => {
-    return apiFetch(`/complaints/${id}/evidence`);
   },
 
   // Dashboard stats
@@ -317,6 +327,14 @@ export const api = {
     return apiFetch("/admin-control/citizens");
   },
   
+  createOfficer: async (data: { name: string; email: string; password: string; phone?: string; department_id: number }) => {
+    return apiFetch("/admin-control/officers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    });
+  },
+
   updateOfficerStatus: async (id: number, status: string) => {
     return apiFetch(`/admin-control/officers/${id}/status`, {
       method: "PUT",
@@ -355,7 +373,6 @@ export const api = {
     category: string;
     ward?: string;
     priority?: string;
-    department?: string;
   }) => {
     return apiFetch("/predictive/estimate", {
       method: "POST",
@@ -364,18 +381,5 @@ export const api = {
     });
   },
 
-  getHotspotForecasts: async () => {
-    return apiFetch("/predictive/hotspots");
-  },
-
-  getTimeSeriesForecast: async (days: number = 14) => {
-    return apiFetch(`/predictive/forecast?days=${days}`);
-  },
-
-  trainPredictiveModels: async (maxSamples: number = 100000) => {
-    return apiFetch(`/predictive/train?max_samples=${maxSamples}`, {
-      method: "POST"
-    });
-  }
 };
 export default api;

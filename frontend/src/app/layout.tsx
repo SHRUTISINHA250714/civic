@@ -1,14 +1,19 @@
-import type { Metadata } from "next";
-// import { Geist, Geist_Mono } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { Inter } from "next/font/google";
 import "./globals.css";
 import { Toaster } from "sonner";
 
-const geistSans = { variable: "--font-geist-sans" };
-const geistMono = { variable: "--font-geist-mono" };
+const inter = Inter({ subsets: ["latin"], variable: "--font-sans", display: "swap" });
 
 export const metadata: Metadata = {
-  title: "CivicAI Karnataka – Smart Civic Grievance Management",
-  description: "AI-Powered Civic Grievance Management System for Karnataka - Automatically classify complaints, verify images, detect duplicates, and route issues to BBMP, BWSSB, BESCOM, and Traffic Police.",
+  title: "CivicAI Karnataka – Civic Grievance Redressal",
+  description:
+    "Report civic issues in Bengaluru by text, voice or photo. Complaints are verified, routed to BBMP, BESCOM, BWSSB or BSWML, and tracked against service deadlines.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
 };
 
 export default function RootLayout({
@@ -17,13 +22,10 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html
-      lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
-    >
-      <body className="min-h-full flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <html lang="en" className={`${inter.variable} h-full`}>
+      <body className="flex min-h-full flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
         {children}
-        <Toaster position="top-right" richColors />
+        <Toaster position="bottom-right" richColors closeButton />
       </body>
     </html>
   );
