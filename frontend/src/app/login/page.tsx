@@ -12,9 +12,9 @@ import { Card, btn } from '@/components/ui';
 // Seeded accounts, shown only when NEXT_PUBLIC_SHOW_DEMO_LOGINS=true (never in production).
 const SHOW_DEMO = process.env.NEXT_PUBLIC_SHOW_DEMO_LOGINS === 'true';
 const DEMO_ACCOUNTS = [
-  { role: 'Citizen', email: 'citizen@gmail.com', password: 'citizenpassword' },
-  { role: 'Officer (BBMP)', email: 'officer.bbmp@civicai.gov.in', password: 'officerpassword' },
-  { role: 'Administrator', email: 'admin@civicai.gov.in', password: 'adminpassword' },
+  { role: 'Citizen', email: 'citizen@gmail.com' },
+  { role: 'Officer (BBMP)', email: 'officer.bbmp@civicai.gov.in' },
+  { role: 'Administrator', email: 'admin@civicai.gov.in' },
 ];
 
 export default function LoginPage() {
@@ -56,13 +56,13 @@ export default function LoginPage() {
       subtitle={<>New here? <Link href="/register" className="font-medium text-blue-600 hover:underline dark:text-blue-400">Create a citizen account</Link></>}
       footer={SHOW_DEMO && (
         <Card className="p-4">
-          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Demo accounts — click to fill</p>
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Demo accounts: click to fill in the email</p>
           <ul className="mt-2 divide-y divide-slate-100 dark:divide-slate-800">
             {DEMO_ACCOUNTS.map((a) => (
               <li key={a.email}>
                 <button
                   type="button"
-                  onClick={() => { setEmail(a.email); setPassword(a.password); }}
+                  onClick={() => setEmail(a.email)}
                   className="flex w-full cursor-pointer items-center justify-between gap-3 py-2 text-left text-sm hover:text-blue-600"
                 >
                   <span className="font-medium text-slate-800 dark:text-slate-200">{a.role}</span>
