@@ -2,6 +2,14 @@
 
 ## December 2026
 
+**Kannada, email and fairer closing**
+- Citizen pages can be switched to Kannada, including notifications, categories and deadlines.
+- Email support: confirming the address, "forgot password" and complaint updates. It switches on when an SMTP account is set.
+- Officers can no longer close a complaint. Only the citizen can, after seeing proof of the work.
+- A citizen can no longer withdraw a complaint that other people have joined, because that also closed their reports.
+- Inactive officers cannot sign in, and their open complaints move to colleagues on duty.
+- The public pages wake the server when they open, so the first sign-in is faster.
+
 **Live on Vercel**
 - The website and API run on Vercel's free plan, with the database, photos and recordings in Neon.
 - Settings, migrations and a data preparation script are included. See [DEPLOYMENT.md](DEPLOYMENT.md).

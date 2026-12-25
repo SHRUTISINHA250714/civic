@@ -883,6 +883,8 @@ def assign_officer_to_complaint(db: Session, complaint: Complaint) -> Optional[O
         officers = db.query(Officer).filter(
             Officer.department_id == category.department_id
         ).all()
+        # Someone who can sign in comes before an inactive officer
+        officers = [o for o in officers if o.status != "Inactive"] or officers
 
     if not officers:
         return None

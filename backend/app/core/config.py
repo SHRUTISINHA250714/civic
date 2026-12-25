@@ -72,6 +72,14 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-flash-lite-latest"
     GEMINI_BACKUP_MODEL: str = "gemini-flash-latest"
 
+    # Email (optional). For Gmail use an app password: https://myaccount.google.com/apppasswords
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = 465
+    SMTP_USER: Optional[str] = None
+    SMTP_PASSWORD: Optional[str] = None
+    EMAIL_FROM: Optional[str] = None  # when it differs from SMTP_USER
+    SITE_URL: Optional[str] = None    # for links in emails; default: the first of BACKEND_CORS_ORIGINS
+
     def validate_for_production(self) -> None:
         if self.ENVIRONMENT != "production":
             return

@@ -286,8 +286,8 @@ export default function AdminDashboard() {
   const handleToggleOfficerStatus = async (id: number, currentStatus: string) => {
     const nextStatus = currentStatus === "On Duty" ? "Inactive" : "On Duty";
     try {
-      await api.updateOfficerStatus(id, nextStatus);
-      toast.success("Officer status updated successfully!");
+      const { message } = await api.updateOfficerStatus(id, nextStatus);
+      toast.success(message, { duration: 7000 });
       loadDashboardData();
     } catch (err: any) {
       toast.error(err.message || "Failed to update officer status.");

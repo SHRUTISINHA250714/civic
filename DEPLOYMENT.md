@@ -48,6 +48,16 @@ In Vercel: **Add New > Project**, import the repository, call the project `civic
 | `GROQ_API_KEY` | From https://console.groq.com/keys |
 | `GEMINI_API_KEY` | From https://aistudio.google.com/apikey |
 
+Optional, for confirming addresses, password resets and complaint updates by email:
+
+| Name | Value |
+|---|---|
+| `SMTP_USER` | A Gmail address. A separate one for this site is best, as citizens see it as the sender |
+| `SMTP_PASSWORD` | An app password from https://myaccount.google.com/apppasswords (needs 2-step verification), not the normal password |
+| `SITE_URL` | The website's address, used in links. Not needed if it is the first in `BACKEND_CORS_ORIGINS` |
+
+For another provider, also set `SMTP_HOST`, `SMTP_PORT` (465, SSL) and `EMAIL_FROM`.
+
 To generate a random value: `python -c "import secrets; print(secrets.token_urlsafe(48))"`
 
 Check `https://<api address>/health`. It should answer `"status": "ok"` and list the AI keys it found.

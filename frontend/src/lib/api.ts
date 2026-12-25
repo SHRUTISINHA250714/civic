@@ -157,7 +157,26 @@ async function apiFetch(endpoint: string, options: RequestInit = {}) {
   }
 }
 
+const postJson = (endpoint: string, data: object) => apiFetch(endpoint, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(data),
+});
+
+let statusRequest: Promise<{ email?: boolean }> | null = null;
+
 export const api = {
+  /**
+   * Which optional features the server has. Called as soon as a public page opens, because it
+   * also wakes the server: the free plan puts it to sleep when nobody is using the site.
+   */
+  status: () => {
+    statusRequest ??= fetch(`${API_ORIGIN}/health`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("not ready"))))
+      .catch(() => { statusRequest = null; return {}; });
+    return statusRequest;
+  },
+
   // Auth APIs
   register: async (data: any) => {
     return apiFetch("/auth/register", {
@@ -195,6 +214,11 @@ export const api = {
     }
   },
   
+  forgotPassword: async (email: string) => postJson("/auth/forgot-password", { email }),
+  resetPassword: async (token: string, password: string) => postJson("/auth/reset-password", { token, password }),
+  confirmEmail: async (token: string) => postJson("/auth/confirm-email", { token }),
+  sendConfirmation: async () => postJson("/auth/send-confirmation", {}),
+
   getMe: async () => {
     return apiFetch("/auth/me");
   },

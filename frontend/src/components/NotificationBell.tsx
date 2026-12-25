@@ -3,11 +3,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell } from 'lucide-react';
 import { api } from '@/lib/api';
+import { useLang } from '@/lib/i18n';
 import { cx, formatDateTime } from '@/components/ui';
 
 const REFRESH_MS = 120_000;
 
 export function NotificationBell({ onOpenComplaint }: { onOpenComplaint?: (id: number) => void }) {
+  const { t } = useLang();
   const [items, setItems] = useState<any[]>([]);
   const [unread, setUnread] = useState(0);
   const [open, setOpen] = useState(false);
@@ -59,7 +61,7 @@ export function NotificationBell({ onOpenComplaint }: { onOpenComplaint?: (id: n
     <div ref={box} className="relative">
       <button
         onClick={() => { setOpen(!open); if (!open) load(); }}
-        aria-label={unread ? `Notifications, ${unread} unread` : 'Notifications'}
+        aria-label={unread ? t('Notifications, {n} unread', { n: unread }) : t('Notifications')}
         aria-expanded={open}
         className="relative cursor-pointer rounded-lg border border-slate-200 p-2 text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
       >
@@ -74,13 +76,13 @@ export function NotificationBell({ onOpenComplaint }: { onOpenComplaint?: (id: n
       {open && (
         <div className="fixed inset-x-3 top-16 z-30 rounded-xl border border-slate-200 bg-white shadow-lg dark:border-slate-700 dark:bg-slate-900 sm:absolute sm:inset-x-auto sm:right-0 sm:top-11 sm:w-96">
           <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-            <p className="text-sm font-semibold text-slate-900 dark:text-white">Notifications</p>
+            <p className="text-sm font-semibold text-slate-900 dark:text-white">{t('Notifications')}</p>
             {unread > 0 && (
-              <button onClick={markAll} className="cursor-pointer text-xs font-medium text-blue-600 hover:underline dark:text-blue-400">Mark all as read</button>
+              <button onClick={markAll} className="cursor-pointer text-xs font-medium text-blue-600 hover:underline dark:text-blue-400">{t('Mark all as read')}</button>
             )}
           </div>
           {items.length === 0 ? (
-            <p className="px-4 py-8 text-center text-sm text-slate-500">Nothing yet. Updates on your complaints appear here.</p>
+            <p className="px-4 py-8 text-center text-sm text-slate-500">{t('Nothing yet. Updates on your complaints appear here.')}</p>
           ) : (
             <ul className="max-h-96 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
               {items.map((n) => (
@@ -88,7 +90,7 @@ export function NotificationBell({ onOpenComplaint }: { onOpenComplaint?: (id: n
                   <button onClick={() => pick(n)} className="flex w-full cursor-pointer gap-3 px-4 py-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50">
                     <span className={cx('mt-1.5 h-2 w-2 shrink-0 rounded-full', n.is_read ? 'bg-transparent' : 'bg-blue-600')} />
                     <span className="min-w-0">
-                      <span className="block text-sm text-slate-700 dark:text-slate-200">{n.message}</span>
+                      <span className="block text-sm text-slate-700 dark:text-slate-200">{t(n.message)}</span>
                       <span className="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">{formatDateTime(n.created_at)}</span>
                     </span>
                   </button>

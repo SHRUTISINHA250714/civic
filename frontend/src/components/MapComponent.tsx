@@ -3,6 +3,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, useMap, useMapEvents } from 'react-leaflet';
 import L from 'leaflet';
+import { useLang } from '@/lib/i18n';
 import 'leaflet/dist/leaflet.css';
 
 // Fix the missing default marker icon assets issue in Leaflet
@@ -147,6 +148,7 @@ export default function MapComponent({
   onLocationSelect,
   interactive = false
 }: MapComponentProps) {
+  const { t } = useLang();
   const isMounted = useSyncExternalStore(
     emptySubscribe,
     () => true,
@@ -156,7 +158,7 @@ export default function MapComponent({
   if (!isMounted) {
     return (
       <div className="w-full h-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-sm text-slate-500 rounded-xl">
-        Loading map
+        {t('Loading map')}
       </div>
     );
   }
@@ -226,10 +228,10 @@ export default function MapComponent({
         >
           <Popup>
             <div className="min-w-[190px] text-slate-700">
-              <p className="text-xs text-slate-500">#{marker.id} · {marker.status}{marker.priority ? ` · ${marker.priority}` : ''}</p>
-              <h4 className="text-sm font-semibold text-slate-900">{marker.category}</h4>
+              <p className="text-xs text-slate-500">#{marker.id} · {t(marker.status)}{marker.priority ? ` · ${t(marker.priority)}` : ''}</p>
+              <h4 className="text-sm font-semibold text-slate-900">{t(marker.category)}</h4>
               {marker.title !== marker.category && <p className="mt-1 line-clamp-2 text-xs">{marker.title}</p>}
-              <p className="mt-1 text-xs">Reported by {marker.impact_count || 1} {(marker.impact_count || 1) === 1 ? 'person' : 'people'}</p>
+              <p className="mt-1 text-xs">{t('Reported by')}: {(marker.impact_count || 1) === 1 ? t('1 person') : t('{n} people', { n: marker.impact_count! })}</p>
               {marker.location_address && <p className="mt-0.5 truncate text-xs text-slate-500">{marker.location_address}</p>}
             </div>
           </Popup>

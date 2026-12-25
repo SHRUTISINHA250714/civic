@@ -10,6 +10,7 @@ import {
 import { api, tokenStorage, getMediaUrl } from '@/lib/api';
 import { recorderOptions, recordingFile, shrinkPhoto } from '@/lib/media';
 import { useComplaintDetail, useComplaintList } from '@/lib/useComplaints';
+import { useLang } from '@/lib/i18n';
 import { toast } from 'sonner';
 import {
   AppHeader, BeforeAfter, Card, Disclosure, EmptyState, EvidenceBadge, Field, Lightbox,
@@ -17,13 +18,18 @@ import {
   btn, cx, evidenceDecision, formatDate, formatDateTime, inputClass, labelClass, languageName,
 } from '@/components/ui';
 
+function MapLoading() {
+  const { t } = useLang();
+  return (
+    <div className="flex h-full w-full items-center justify-center rounded-xl bg-slate-100 text-sm text-slate-500 dark:bg-slate-800">
+      {t('Loading map')}
+    </div>
+  );
+}
+
 const MapComponent = dynamic(() => import('@/components/MapComponent'), {
   ssr: false,
-  loading: () => (
-    <div className="flex h-full w-full items-center justify-center rounded-xl bg-slate-100 text-sm text-slate-500 dark:bg-slate-800">
-      Loading map
-    </div>
-  ),
+  loading: MapLoading,
 });
 
 const BENGALURU: [number, number] = [12.971598, 77.594562];
@@ -80,6 +86,7 @@ function stageIndex(status: string, evidenceCheck?: any) {
 
 /** Six-stage progress line. Labels collapse to the current stage on small screens. */
 function ProgressSteps({ status, evidenceCheck }: { status: string; evidenceCheck?: any }) {
+  const { t } = useLang();
   const current = stageIndex(status, evidenceCheck);
   return (
     <div>
@@ -111,12 +118,12 @@ function ProgressSteps({ status, evidenceCheck }: { status: string; evidenceChec
               i === current && 'font-medium text-slate-900 dark:text-white',
             )}
           >
-            {label}
+            {t(label)}
           </span>
         ))}
       </div>
       <p className="mt-2 text-xs text-slate-600 dark:text-slate-300 sm:hidden">
-        Step {current + 1} of {STAGES.length}: <span className="font-medium">{STAGES[current]}</span>
+        {t('Step {n} of {total}:', { n: current + 1, total: STAGES.length })} <span className="font-medium">{t(STAGES[current])}</span>
       </p>
     </div>
   );
@@ -124,7 +131,9 @@ function ProgressSteps({ status, evidenceCheck }: { status: string; evidenceChec
 
 export default function CitizenDashboard() {
   const router = useRouter();
+  const { t, lang } = useLang();
   const [user, setUser] = useState<any>(null);
+  const [emailToConfirm, setEmailToConfirm] = useState<string | null>(null);
 
   const [stats, setStats] = useState<any>({
     total_complaints: 0, active_complaints: 0,
@@ -211,12 +220,17 @@ export default function CitizenDashboard() {
     tokenStorage.ensureSession('Citizen').then((userInfo) => {
       if (cancelled) return;
       if (!userInfo) {
-        toast.error('Please sign in to continue.');
+        toast.error(t('Please sign in to continue.'));
         router.push('/login');
       } else {
         setUser(userInfo);
         loadStats();
         api.getDepartmentsAndCategories().then(setDepartments).catch(() => {});
+        api.status().then(async (s) => {
+          if (!s.email) return;
+          const me = await api.getMe();
+          if (!cancelled && !me.email_confirmed) setEmailToConfirm(me.email);
+        }).catch(() => {});
       }
     });
     return () => { cancelled = true; };
@@ -257,15 +271,24 @@ export default function CitizenDashboard() {
     }
   };
 
+  const confirmEmail = async () => {
+    try {
+      toast.success(t((await api.sendConfirmation()).message));
+      setEmailToConfirm(null);
+    } catch (err: any) {
+      toast.error(t(err.message));
+    }
+  };
+
   const handleLogout = () => {
     tokenStorage.clearToken();
-    toast.success('Logged out successfully');
+    toast.success(t('Logged out successfully'));
     router.push('/login');
   };
 
   const handleAutoLocate = () => {
-    if (!navigator.geolocation) { toast.error('Geolocation not supported'); return; }
-    const id = toast.loading('Detecting GPS location...');
+    if (!navigator.geolocation) { toast.error(t('Geolocation not supported')); return; }
+    const id = toast.loading(t('Detecting GPS location...'));
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setLatitude(pos.coords.latitude);
@@ -273,9 +296,9 @@ export default function CitizenDashboard() {
         setGpsAccuracy(pos.coords.accuracy);
         setLocationChosen(true);
         toast.dismiss(id);
-        toast.success(`Location locked (±${Math.round(pos.coords.accuracy)}m)`);
+        toast.success(t('Location locked (±{n}m)', { n: Math.round(pos.coords.accuracy) }));
       },
-      () => { toast.dismiss(id); toast.error('GPS failed. Pin location on map.'); },
+      () => { toast.dismiss(id); toast.error(t('GPS failed. Pin location on map.')); },
       { enableHighAccuracy: true, timeout: 10000 }
     );
   };
@@ -299,7 +322,7 @@ export default function CitizenDashboard() {
       setRecordingSeconds(0);
       timerRef.current = setInterval(() => setRecordingSeconds((s) => s + 1), 1000);
       setTimeout(() => { if (mr.state === 'recording') mr.stop(); }, MAX_RECORDING_SECONDS * 1000);
-    } catch { toast.error('The microphone could not be used. Please allow access in your browser and try again.'); }
+    } catch { toast.error(t('The microphone could not be used. Please allow access in your browser and try again.')); }
   };
 
   const stopRecording = () => {
@@ -370,7 +393,7 @@ export default function CitizenDashboard() {
       setPhotoCheck(checked);
       return checked;
     } catch (err: any) {
-      toast.error(err.message);
+      toast.error(t(err.message));
       return null;
     } finally {
       setIsVerifyingEvidence(false);
@@ -414,7 +437,7 @@ export default function CitizenDashboard() {
 
       const res = await api.raiseComplaint(fd);
       if (res.is_duplicate) setDuplicateResultModal(res);
-      else toast.success(`Complaint #${res.id} filed and sent to ${res.department_name}.`);
+      else toast.success(t('Complaint #{id} filed and sent to {department}.', { id: res.id, department: t(res.department_name) }));
       resetForm();
       setIsFormOpen(false);
       refresh();
@@ -423,7 +446,7 @@ export default function CitizenDashboard() {
       if (/evidence verification failed/i.test(err.message)) {
         setPhotoCheck({ verdict: 'MISMATCH', explanation: err.message.replace(/^evidence verification failed:\s*/i, '') });
       } else {
-        toast.error(err.message || 'The complaint could not be sent.', { duration: 6000 });
+        toast.error(t(err.message || 'The complaint could not be sent.'), { duration: 6000 });
       }
     } finally { setIsSubmitting(false); }
   };
@@ -447,12 +470,12 @@ export default function CitizenDashboard() {
         feedback_rating: feedbackRating,
         feedback_remarks: feedbackRemarks,
       });
-      toast.success(approve ? 'Thank you. The complaint is closed.' : 'The complaint has been reopened for the officer.');
+      toast.success(t(approve ? 'Thank you. The complaint is closed.' : 'The complaint has been reopened for the officer.'));
       setIsVerifyModalOpen(false);
       refresh();
       openDetail(verifyComplaint.id);
     } catch (err: any) {
-      toast.error(err.message || 'Action failed.');
+      toast.error(t(err.message || 'Action failed.'));
     } finally { setIsVerifying(false); }
   };
 
@@ -488,7 +511,7 @@ export default function CitizenDashboard() {
     <div className="flex min-h-screen flex-col bg-slate-50 dark:bg-slate-950">
       <AppHeader portal="Citizen portal" userName={user?.name} onLogout={handleLogout} onOpenComplaint={showComplaint}>
         <button onClick={() => setIsFormOpen(true)} className={btn.primary}>
-          <Plus className="h-4 w-4" /> <span className="hidden sm:inline">Report an issue</span><span className="sm:hidden">Report</span>
+          <Plus className="h-4 w-4" /> <span className="hidden sm:inline">{t('Report an issue')}</span><span className="sm:hidden">{t('Report')}</span>
         </button>
       </AppHeader>
 
@@ -497,26 +520,35 @@ export default function CitizenDashboard() {
           <Notice
             tone="amber"
             icon={<AlertTriangle className="h-4 w-4" />}
-            title={`${awaiting} ${awaiting === 1 ? 'complaint is' : 'complaints are'} waiting for your confirmation`}
+            title={awaiting === 1 ? t('1 complaint is waiting for your confirmation') : t('{n} complaints are waiting for your confirmation', { n: awaiting })}
             action={
-              firstAwaiting && <button onClick={() => openVerifyModal(firstAwaiting.id)} className={btn.secondary}>Review</button>
+              firstAwaiting && <button onClick={() => openVerifyModal(firstAwaiting.id)} className={btn.secondary}>{t('Review')}</button>
             }
           >
-            An officer has marked the work as done. Check the proof photo and confirm, or reopen the complaint.
+            {t('An officer has marked the work as done. Check the proof photo and confirm, or reopen the complaint.')}
+          </Notice>
+        )}
+
+        {emailToConfirm && (
+          <Notice
+            title={t('Get updates by email')}
+            action={<button onClick={confirmEmail} className={btn.secondary}>{t('Send the link')}</button>}
+          >
+            {t('Confirm your address, {email}, to receive updates about your complaints there too.', { email: emailToConfirm })}
           </Notice>
         )}
 
         <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
-          <StatCard label="Total reported" value={stats.total_complaints} />
-          <StatCard label="Open" value={stats.active_complaints} tone="blue" />
-          <StatCard label="Awaiting your confirmation" value={awaiting} tone={awaiting ? 'amber' : 'neutral'} />
-          <StatCard label="Closed" value={stats.closed_complaints} tone="green" />
+          <StatCard label={t('Total reported')} value={stats.total_complaints} />
+          <StatCard label={t('Open')} value={stats.active_complaints} tone="blue" />
+          <StatCard label={t('Awaiting your confirmation')} value={awaiting} tone={awaiting ? 'amber' : 'neutral'} />
+          <StatCard label={t('Closed')} value={stats.closed_complaints} tone="green" />
         </section>
 
         <main className="grid grid-cols-1 gap-6 lg:grid-cols-5">
           {/* ── Complaint list ─────────────────────────────────────────────── */}
           <div className="space-y-3 lg:col-span-2">
-            <SectionTitle hint={list.counts.all ? `${list.counts.all} in total` : undefined}>My complaints</SectionTitle>
+            <SectionTitle hint={list.counts.all ? t('{n} in total', { n: list.counts.all }) : undefined}>{t('My complaints')}</SectionTitle>
             {((list.counts.all ?? 0) > 8 || list.search || list.tab !== 'all') && (
               <div className="flex gap-2">
                 <div className="relative flex-1">
@@ -525,32 +557,32 @@ export default function CitizenDashboard() {
                     type="search"
                     value={list.search}
                     onChange={(e) => list.setSearch(e.target.value)}
-                    placeholder="Search"
-                    aria-label="Search my complaints"
+                    placeholder={t('Search')}
+                    aria-label={t('Search my complaints')}
                     className={cx(inputClass, 'pl-9')}
                   />
                 </div>
-                <select value={list.tab} onChange={(e) => list.setTab(e.target.value)} aria-label="Show" className={cx(inputClass, 'w-auto! shrink-0')}>
-                  <option value="all">All</option>
-                  <option value="open">Open ({list.counts.open ?? 0})</option>
-                  <option value="completed">Completed ({list.counts.completed ?? 0})</option>
+                <select value={list.tab} onChange={(e) => list.setTab(e.target.value)} aria-label={t('Show')} className={cx(inputClass, 'w-auto! shrink-0')}>
+                  <option value="all">{t('All')}</option>
+                  <option value="open">{t('Open ({n})', { n: list.counts.open ?? 0 })}</option>
+                  <option value="completed">{t('Completed ({n})', { n: list.counts.completed ?? 0 })}</option>
                 </select>
               </div>
             )}
             <Card className="max-h-[720px] overflow-y-auto">
               {list.error && !list.items.length ? (
-                <EmptyState title="Your complaints could not be loaded" hint={list.error} action={<button onClick={list.reload} className={btn.secondary}>Try again</button>} />
+                <EmptyState title={t('Your complaints could not be loaded')} hint={t(list.error)} action={<button onClick={list.reload} className={btn.secondary}>{t('Try again')}</button>} />
               ) : list.loading && !list.items.length ? (
                 <ListSkeleton />
               ) : list.items.length === 0 ? (
                 list.search || list.tab !== 'all' ? (
-                  <EmptyState icon={<Search className="h-8 w-8" />} title="Nothing matches" hint="Try another word, or show all complaints." />
+                  <EmptyState icon={<Search className="h-8 w-8" />} title={t('Nothing matches')} hint={t('Try another word, or show all complaints.')} />
                 ) : (
                   <EmptyState
                     icon={<Inbox className="h-10 w-10" />}
-                    title="No complaints yet"
-                    hint="When you report an issue it will appear here with its live status."
-                    action={<button onClick={() => setIsFormOpen(true)} className={btn.primary}><Plus className="h-4 w-4" /> Report an issue</button>}
+                    title={t('No complaints yet')}
+                    hint={t('When you report an issue it will appear here with its live status.')}
+                    action={<button onClick={() => setIsFormOpen(true)} className={btn.primary}><Plus className="h-4 w-4" /> {t('Report an issue')}</button>}
                   />
                 )
               ) : (
@@ -571,18 +603,18 @@ export default function CitizenDashboard() {
                           )}
                         >
                           <div className="flex items-start justify-between gap-3">
-                            <p className="min-w-0 truncate text-sm font-semibold text-slate-900 dark:text-white">{c.category_name}</p>
+                            <p className="min-w-0 truncate text-sm font-semibold text-slate-900 dark:text-white">{t(c.category_name)}</p>
                             <StatusBadge status={c.status} />
                           </div>
                           <p className="mt-1 line-clamp-2 text-sm text-slate-600 dark:text-slate-300">
                             {c.description}
                           </p>
                           <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                            #{c.id} · {c.department_name} · {formatDate(c.created_at)}
-                            {(c.impact_count || 1) > 1 && ` · ${c.impact_count} reports`}
+                            #{c.id} · {t(c.department_name || '—')} · {formatDate(c.created_at)}
+                            {(c.impact_count || 1) > 1 && ` · ${t('{n} reports', { n: c.impact_count })}`}
                           </p>
                           {needsYou ? (
-                            <p className="mt-2 text-xs font-medium text-amber-700 dark:text-amber-400">Needs your confirmation</p>
+                            <p className="mt-2 text-xs font-medium text-amber-700 dark:text-amber-400">{t('Needs your confirmation')}</p>
                           ) : c.sla_summary ? (
                             <div className="mt-2"><SlaMeter sla={c.sla_summary} status={c.status} compact /></div>
                           ) : null}
@@ -604,9 +636,9 @@ export default function CitizenDashboard() {
                 <div className="flex items-start justify-between gap-4">
                   <div className="min-w-0">
                     <p className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                      Complaint #{sc.id} {detailLoading && !sc.images && <Loader2 className="h-3 w-3 animate-spin" />}
+                      {t('Complaint #{id}', { id: sc.id })} {detailLoading && !sc.images && <Loader2 className="h-3 w-3 animate-spin" />}
                     </p>
-                    <h2 className="mt-0.5 text-lg font-semibold text-slate-900 dark:text-white">{sc.category_name}</h2>
+                    <h2 className="mt-0.5 text-lg font-semibold text-slate-900 dark:text-white">{t(sc.category_name)}</h2>
                   </div>
                   <StatusBadge status={sc.status} />
                 </div>
@@ -616,13 +648,13 @@ export default function CitizenDashboard() {
                 </p>
 
                 <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                  <Field label="Department">{sc.department_name || '—'}</Field>
-                  <Field label="Priority">{sc.priority ? <PriorityBadge priority={sc.priority} /> : '—'}</Field>
-                  <Field label="Reported">{formatDate(sc.created_at)}</Field>
-                  <Field label="Reported by">
+                  <Field label={t('Department')}>{t(sc.department_name || '—')}</Field>
+                  <Field label={t('Priority')}>{sc.priority ? <PriorityBadge priority={sc.priority} /> : '—'}</Field>
+                  <Field label={t('Reported on')}>{formatDate(sc.created_at)}</Field>
+                  <Field label={t('Reported by')}>
                     <span className="inline-flex items-center gap-1">
                       <Users className="h-3.5 w-3.5 text-slate-400" />
-                      {sc.impact_count || 1} {(sc.impact_count || 1) === 1 ? 'person' : 'people'}
+                      {(sc.impact_count || 1) === 1 ? t('1 person') : t('{n} people', { n: sc.impact_count })}
                     </span>
                   </Field>
                 </dl>
@@ -638,23 +670,23 @@ export default function CitizenDashboard() {
                 {sc.status === 'Resolved' && sc.citizen_verified === null && (
                   <Notice
                     tone="amber"
-                    title="Has this been fixed?"
-                    action={<button onClick={() => openVerifyModal(sc.id)} className={btn.primary}>Review and confirm</button>}
+                    title={t('Has this been fixed?')}
+                    action={<button onClick={() => openVerifyModal(sc.id)} className={btn.primary}>{t('Review and confirm')}</button>}
                   >
-                    The officer has marked the work as done. Compare the photos below and confirm, or reopen the complaint.
+                    {t('The officer has marked the work as done. Compare the photos below and confirm, or reopen the complaint.')}
                   </Notice>
                 )}
 
                 {sc.citizen_verified !== null && sc.citizen_verified !== undefined && (
-                  <Notice tone={sc.citizen_verified ? 'green' : 'red'} title={sc.citizen_verified ? 'You confirmed this fix' : 'You reopened this complaint'}>
+                  <Notice tone={sc.citizen_verified ? 'green' : 'red'} title={t(sc.citizen_verified ? 'You confirmed this fix' : 'You reopened this complaint')}>
                     {sc.citizen_feedback_rating ? <Stars value={sc.citizen_feedback_rating} /> : null}
                     {sc.citizen_feedback_remarks ? <p className="mt-1">{sc.citizen_feedback_remarks}</p> : null}
                   </Notice>
                 )}
 
                 {parentId && (
-                  <Notice tone="violet" title={`Linked to complaint #${parentId}`}>
-                    Someone reported the same issue earlier, so both reports are being handled together. The progress below is for the shared complaint.
+                  <Notice tone="violet" title={t('Linked to complaint #{id}', { id: parentId })}>
+                    {t('Someone reported the same issue earlier, so both reports are being handled together. The progress below is for the shared complaint.')}
                   </Notice>
                 )}
 
@@ -663,7 +695,7 @@ export default function CitizenDashboard() {
                   <ProgressSteps status={sc.parent_status || sc.status} evidenceCheck={sc.evidence_check} />
                   {sc.reopen_count > 0 && (
                     <p className="text-xs text-red-600 dark:text-red-400">
-                      Reopened {sc.reopen_count} {sc.reopen_count === 1 ? 'time' : 'times'} — the officer is addressing it again.
+                      {t('Reopened {n} times — the officer is addressing it again.', { n: sc.reopen_count })}
                     </p>
                   )}
                   {sc.sla_summary && (
@@ -676,29 +708,29 @@ export default function CitizenDashboard() {
                 {/* Photos */}
                 {(sc.status === 'Resolved' || getResolutionImages(sc).length > 0) && sc.images ? (
                   <div className="space-y-3">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Before and after</h3>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{t('Before and after')}</h3>
                     <BeforeAfter
                       before={getReportingImages(sc)[0]?.image_url}
                       after={getResolutionImages(sc)[0]?.image_url}
-                      onOpen={(img) => setPreviewImage({ ...img, subtitle: `Complaint #${sc.id} — ${sc.category_name}` })}
+                      onOpen={(img) => setPreviewImage({ ...img, subtitle: `${t('Complaint #{id}', { id: sc.id })} — ${t(sc.category_name)}` })}
                     />
                     <p className="text-sm text-slate-600 dark:text-slate-300">
                       <span className="text-slate-500 dark:text-slate-400">
-                        Note from {resolvedEntry?.changed_by_name || sc.assigned_officer_name || 'the field officer'}:{' '}
+                        {t('Note from {name}:', { name: resolvedEntry?.changed_by_name || sc.assigned_officer_name || t('the field officer') })}{' '}
                       </span>
-                      {resolvedEntry?.remarks || 'Work completed by field team.'}
+                      {resolvedEntry?.remarks || t('Work completed by field team.')}
                     </p>
                   </div>
                 ) : getReportingImages(sc).length > 0 ? (
                   <div className="space-y-3">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">Your photo</h3>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{t('Your photo')}</h3>
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                       {getReportingImages(sc).map((img: any) => (
                         <Photo
                           key={img.id}
                           url={img.image_url}
-                          alt="Photo submitted with the complaint"
-                          onClick={() => setPreviewImage({ url: img.image_url, title: 'Photo submitted with the complaint', subtitle: `Complaint #${sc.id} — ${sc.category_name}` })}
+                          alt={t('Photo submitted with the complaint')}
+                          onClick={() => setPreviewImage({ url: img.image_url, title: t('Photo submitted with the complaint'), subtitle: `${t('Complaint #{id}', { id: sc.id })} — ${t(sc.category_name)}` })}
                           className="aspect-video w-full rounded-lg border border-slate-200 bg-slate-100 object-cover dark:border-slate-800 dark:bg-slate-800"
                         />
                       ))}
@@ -709,7 +741,7 @@ export default function CitizenDashboard() {
                 {sc.audio_url && (
                   <div className="space-y-2">
                     <h3 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900 dark:text-white">
-                      <Volume2 className="h-4 w-4 text-slate-400" /> Voice note
+                      <Volume2 className="h-4 w-4 text-slate-400" /> {t('Voice note')}
                     </h3>
                     <audio key={sc.id} controls className="h-10 w-full" src={getMediaUrl(sc.audio_url)} />
                   </div>
@@ -718,14 +750,14 @@ export default function CitizenDashboard() {
                 {/* Secondary detail, collapsed */}
                 <div className="space-y-2">
                   {timeline.length > 0 && (
-                    <Disclosure title="Activity" summary={`${timeline.length} ${timeline.length === 1 ? 'update' : 'updates'}`}>
+                    <Disclosure title={t('Activity')} summary={timeline.length === 1 ? t('1 update') : t('{n} updates', { n: timeline.length })}>
                       <ol className="space-y-3">
                         {timeline.map((h: any) => (
                           <li key={h.id} className="flex gap-3 text-sm">
                             <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-400" />
                             <div className="min-w-0">
                               <p className="text-slate-900 dark:text-slate-100">
-                                <span className="font-medium">{h.status}</span>
+                                <span className="font-medium">{t(h.status)}</span>
                                 <span className="text-slate-500 dark:text-slate-400"> · {h.changed_by_name}{h.created_at ? ` · ${formatDateTime(h.created_at)}` : ''}</span>
                               </p>
                               {h.remarks && <p className="mt-0.5 text-slate-600 dark:text-slate-300">{cleanVerificationDetails(h.remarks)}</p>}
@@ -737,17 +769,17 @@ export default function CitizenDashboard() {
                   )}
 
                   {sc.evidence_check && (
-                    <Disclosure title="Photo verification" summary={<EvidenceBadge check={sc.evidence_check} />}>
+                    <Disclosure title={t('Photo verification')} summary={<EvidenceBadge check={sc.evidence_check} />}>
                       <div className="space-y-3 text-sm text-slate-600 dark:text-slate-300">
                         <dl className="grid grid-cols-2 gap-4">
-                          <Field label="Result">{evidenceDecision(sc.evidence_check).label}</Field>
-                          <Field label="Confidence score">{Math.round(sc.evidence_check.trust_score)} / 100</Field>
+                          <Field label={t('Result')}>{t(evidenceDecision(sc.evidence_check).label)}</Field>
+                          <Field label={t('Confidence score')}>{Math.round(sc.evidence_check.trust_score)} / 100</Field>
                         </dl>
                         {sc.evidence_check.semantic_match_status === 'MISMATCH' && (
-                          <p>The photo did not clearly match the reported category, so an officer will review it manually.</p>
+                          <p>{t('The photo did not clearly match the reported category, so an officer will review it manually.')}</p>
                         )}
                         {sc.evidence_check.is_reused_image && (
-                          <p>This photo matches one submitted with complaint #{sc.evidence_check.reused_complaint_id}.</p>
+                          <p>{t('This photo matches one submitted with complaint #{id}.', { id: sc.evidence_check.reused_complaint_id })}</p>
                         )}
                         {cleanVerificationDetails(sc.evidence_check.verification_details) && (
                           <p>{cleanVerificationDetails(sc.evidence_check.verification_details)}</p>
@@ -757,17 +789,17 @@ export default function CitizenDashboard() {
                   )}
 
                   {sc.ai_prediction && (
-                    <Disclosure title="How this was classified">
+                    <Disclosure title={t('How this was classified')}>
                       <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-                        <Field label="Category">
-                          {sc.ai_prediction.predicted_category_name}
+                        <Field label={t('Category')}>
+                          {t(sc.ai_prediction.predicted_category_name || '—')}
                           <span className="ml-1 font-normal text-slate-500">{(sc.ai_prediction.category_confidence * 100).toFixed(0)}%</span>
                         </Field>
-                        <Field label="Priority">
-                          {sc.ai_prediction.predicted_priority}
+                        <Field label={t('Priority')}>
+                          {t(sc.ai_prediction.predicted_priority || '—')}
                           <span className="ml-1 font-normal text-slate-500">{(sc.ai_prediction.priority_confidence * 100).toFixed(0)}%</span>
                         </Field>
-                        <Field label="Submitted by">{sc.ai_prediction.transcription_used ? 'Voice' : 'Text'}</Field>
+                        <Field label={t('Submitted by')}>{t(sc.ai_prediction.transcription_used ? 'Voice' : 'Text')}</Field>
                       </dl>
                     </Disclosure>
                   )}
@@ -777,14 +809,14 @@ export default function CitizenDashboard() {
               <Card>
                 <EmptyState
                   icon={<Inbox className="h-10 w-10" />}
-                  title="Select a complaint"
-                  hint="Choose a complaint from the list to see its progress, photos and deadline."
+                  title={t('Select a complaint')}
+                  hint={t('Choose a complaint from the list to see its progress, photos and deadline.')}
                 />
               </Card>
             )}
 
             <div className="space-y-3">
-              <SectionTitle hint={sc ? `Open reports within 5 km of complaint #${sc.id}` : 'Open reports within 5 km'}>Issues reported nearby</SectionTitle>
+              <SectionTitle hint={sc ? t('Open reports within 5 km of complaint #{id}', { id: sc.id }) : t('Open reports within 5 km')}>{t('Issues reported nearby')}</SectionTitle>
               <Card className="h-72 overflow-hidden">
                 <MapComponent
                   center={[mapLat, mapLon]}
@@ -808,23 +840,23 @@ export default function CitizenDashboard() {
       <Modal
         open={isFormOpen}
         onClose={closeForm}
-        title="Report an issue"
-        subtitle="Describe it by typing or speaking, in any language. We work out the right department."
+        title={t('Report an issue')}
+        subtitle={t('Describe it by typing or speaking, in any language. We work out the right department.')}
         footer={
           duplicateWarning ? (
             <div className="flex flex-col gap-2 sm:flex-row">
               <button onClick={() => handleSubmitGrievance({ joinId: duplicateWarning.duplicate_of_id })} disabled={submitBlocked} className={cx(btn.primary, 'flex-1')}>
-                {busy && <Loader2 className="h-4 w-4 animate-spin" />} Yes, add my report to it
+                {busy && <Loader2 className="h-4 w-4 animate-spin" />} {t('Yes, add my report to it')}
               </button>
               <button onClick={() => handleSubmitGrievance({ separate: true })} disabled={submitBlocked} className={cx(btn.secondary, 'flex-1')}>
-                No, file separately
+                {t('No, file separately')}
               </button>
             </div>
           ) : (
             <button onClick={() => handleSubmitGrievance()} disabled={submitBlocked} className={cx(btn.primary, 'w-full py-2.5')}>
               {busy && !isRecording && <Loader2 className="h-4 w-4 animate-spin" />}
-              {isSubmitting ? 'Sending' : isVerifyingEvidence ? 'Checking the photo' : isTranscribing ? 'Writing down your recording'
-                : missing.length ? `Still needed: ${missing.join(', ')}` : 'Submit complaint'}
+              {isSubmitting ? t('Sending') : isVerifyingEvidence ? t('Checking the photo') : isTranscribing ? t('Writing down your recording')
+                : missing.length ? t('Still needed: {what}', { what: missing.map((m) => t(String(m))).join(', ') }) : t('Submit complaint')}
             </button>
           )
         }
@@ -833,16 +865,16 @@ export default function CitizenDashboard() {
           {/* 1. What */}
           <section className="space-y-3">
             <div className="flex items-center justify-between">
-              <label htmlFor="description" className={cx(labelClass, 'mb-0')}>1. What is the problem?</label>
+              <label htmlFor="description" className={cx(labelClass, 'mb-0')}>{t('1. What is the problem?')}</label>
               {isAiPreviewLoading && (
-                <span className="flex items-center gap-1 text-xs text-slate-500"><Loader2 className="h-3 w-3 animate-spin" /> Analysing</span>
+                <span className="flex items-center gap-1 text-xs text-slate-500"><Loader2 className="h-3 w-3 animate-spin" /> {t('Analysing')}</span>
               )}
             </div>
             <textarea
               id="description"
               value={description}
               onChange={(e) => handleDescriptionChange(e.target.value)}
-              placeholder="e.g. Garbage has not been collected for 3 days, or ರಸ್ತೆಯಲ್ಲಿ ದೊಡ್ಡ ಗುಂಡಿ ಬಿದ್ದಿದೆ"
+              placeholder={t('e.g. Garbage has not been collected for 3 days, or ರಸ್ತೆಯಲ್ಲಿ ದೊಡ್ಡ ಗುಂಡಿ ಬಿದ್ದಿದೆ')}
               className={cx(inputClass, 'resize-none')}
               rows={3}
             />
@@ -850,42 +882,52 @@ export default function CitizenDashboard() {
             <div className="flex flex-wrap items-center gap-3">
               {!isRecording && !audioFile && (
                 <button onClick={startRecording} type="button" className={btn.secondary}>
-                  <Mic className="h-4 w-4" /> Speak instead
+                  <Mic className="h-4 w-4" /> {t('Speak instead')}
                 </button>
               )}
               {isRecording && (
                 <>
                   <span className="flex items-center gap-2 text-sm font-medium text-red-600">
-                    <span className="h-2 w-2 rounded-full bg-red-500" /> Recording {recordingSeconds}s of {MAX_RECORDING_SECONDS}s
+                    <span className="h-2 w-2 rounded-full bg-red-500" /> {t('Recording {n}s of {max}s', { n: recordingSeconds, max: MAX_RECORDING_SECONDS })}
                   </span>
-                  <button onClick={stopRecording} type="button" className={btn.secondary}><Square className="h-3.5 w-3.5" /> Stop</button>
+                  <button onClick={stopRecording} type="button" className={btn.secondary}><Square className="h-3.5 w-3.5" /> {t('Stop')}</button>
                 </>
               )}
               {audioFile && !isRecording && (
                 <span className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
                   {isTranscribing
-                    ? <><Loader2 className="h-4 w-4 animate-spin" /> Writing down what you said</>
-                    : <><CheckCircle2 className="h-4 w-4 text-emerald-600" /> Voice note attached</>}
-                  <button onClick={removeRecording} type="button" className="cursor-pointer text-sm text-slate-500 underline hover:text-slate-800">Remove</button>
+                    ? <><Loader2 className="h-4 w-4 animate-spin" /> {t('Writing down what you said')}</>
+                    : <><CheckCircle2 className="h-4 w-4 text-emerald-600" /> {t('Voice note attached')}</>}
+                  <button onClick={removeRecording} type="button" className="cursor-pointer text-sm text-slate-500 underline hover:text-slate-800">{t('Remove')}</button>
                 </span>
               )}
             </div>
 
             {voiceNote && (
-              <p className={cx('text-sm', voiceNote.ok ? 'text-slate-600 dark:text-slate-300' : 'text-amber-700 dark:text-amber-400')}>{voiceNote.text}</p>
+              <p className={cx('text-sm', voiceNote.ok ? 'text-slate-600 dark:text-slate-300' : 'text-amber-700 dark:text-amber-400')}>{t(voiceNote.text)}</p>
             )}
 
             {aiPreview && description.trim().length >= 3 && (
               <div className="rounded-lg bg-slate-50 px-3.5 py-3 text-sm dark:bg-slate-800/60">
                 <p className="text-slate-700 dark:text-slate-200">
-                  This will go to <span className="font-semibold">{aiPreview.agency || aiPreview.predicted_department}</span>
-                  {' '}as <span className="font-semibold">{aiPreview.predicted_category_name || aiPreview.subcategory || aiPreview.category}</span>
-                  {aiPreview.predicted_priority && <> · <PriorityBadge priority={aiPreview.predicted_priority} /> priority</>}
+                  {lang === 'kn' ? (
+                    <>
+                      ಇದು <span className="font-semibold">{aiPreview.agency || aiPreview.predicted_department}</span> ಇಲಾಖೆಗೆ ಹೋಗುತ್ತದೆ.
+                      {' '}ವಿಭಾಗ: <span className="font-semibold">{t(aiPreview.predicted_category_name || aiPreview.subcategory || aiPreview.category)}</span>
+                      {aiPreview.predicted_priority && <> · ಆದ್ಯತೆ <PriorityBadge priority={aiPreview.predicted_priority} /></>}
+                    </>
+                  ) : (
+                    <>
+                      This will go to <span className="font-semibold">{aiPreview.agency || aiPreview.predicted_department}</span>
+                      {' '}as <span className="font-semibold">{aiPreview.predicted_category_name || aiPreview.subcategory || aiPreview.category}</span>
+                      {aiPreview.predicted_priority && <> · <PriorityBadge priority={aiPreview.predicted_priority} /> priority</>}
+                    </>
+                  )}
                 </p>
                 {aiPreview.detected_language !== 'en' && aiPreview.translated_text && (
                   <p className="mt-1.5 text-slate-600 dark:text-slate-300">
                     <span className="text-slate-500 dark:text-slate-400">
-                      Understood from {languageName(aiPreview.detected_language) || 'your language'} as:{' '}
+                      {t('Understood from {language} as:', { language: t(languageName(aiPreview.detected_language) || 'your language') })}{' '}
                     </span>
                     {aiPreview.translated_text}
                   </p>
@@ -896,7 +938,7 @@ export default function CitizenDashboard() {
 
           {/* 2. Photo */}
           <section className="space-y-3">
-            <p className={cx(labelClass, 'mb-0')}>2. Add a photo <span className="font-normal text-slate-500">(required)</span></p>
+            <p className={cx(labelClass, 'mb-0')}>{t('2. Add a photo')} <span className="font-normal text-slate-500">{t('(required)')}</span></p>
             <label
               className={cx(
                 'flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed px-4 py-6 text-center transition hover:border-blue-400',
@@ -906,13 +948,13 @@ export default function CitizenDashboard() {
               {imageFile ? (
                 <span className="flex items-center gap-2 text-sm font-medium text-slate-800 dark:text-slate-100">
                   <CheckCircle2 className="h-4 w-4 text-emerald-600" /> {imageFile.name}
-                  <span className="font-normal text-blue-600 underline">Change</span>
+                  <span className="font-normal text-blue-600 underline">{t('Change')}</span>
                 </span>
               ) : (
                 <>
                   <ImagePlus className="mb-2 h-6 w-6 text-slate-400" />
-                  <span className="text-sm font-medium text-slate-700 dark:text-slate-200">Take or upload a photo</span>
-                  <span className="mt-0.5 text-xs text-slate-500">A clear photo of the issue itself works best</span>
+                  <span className="text-sm font-medium text-slate-700 dark:text-slate-200">{t('Take or upload a photo')}</span>
+                  <span className="mt-0.5 text-xs text-slate-500">{t('A clear photo of the issue itself works best')}</span>
                 </>
               )}
               <input type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(e) => { if (e.target.files?.[0]) pickPhoto(e.target.files[0]); e.target.value = ''; }} />
@@ -920,25 +962,25 @@ export default function CitizenDashboard() {
 
             {isVerifyingEvidence && (
               <p className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-                <Loader2 className="h-4 w-4 animate-spin" /> Checking that the photo matches your description
+                <Loader2 className="h-4 w-4 animate-spin" /> {t('Checking that the photo matches your description')}
               </p>
             )}
 
             {!isVerifyingEvidence && verdict === 'MATCH' && (
               <p className="flex items-start gap-2 text-sm text-emerald-700 dark:text-emerald-400">
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> Photo matches your description.
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" /> {t('Photo matches your description.')}
               </p>
             )}
 
             {!isVerifyingEvidence && photoCheck && verdict !== 'MATCH' && (
               <Notice
                 tone="amber"
-                title={verdict === 'MISMATCH' ? 'This photo does not seem to show the problem you described' : 'We could not clearly see the problem in this photo'}
+                title={t(verdict === 'MISMATCH' ? 'This photo does not seem to show the problem you described' : 'We could not clearly see the problem in this photo')}
               >
-                <p>{photoCheck.explanation}</p>
+                <p>{t(photoCheck.explanation)}</p>
                 <label className="mt-2 flex cursor-pointer items-start gap-2 font-medium">
                   <input type="checkbox" checked={photoConfirmed} onChange={(e) => setPhotoConfirmed(e.target.checked)} className="mt-1" />
-                  The photo is right. Send it, and an officer will check it.
+                  {t('The photo is right. Send it, and an officer will check it.')}
                 </label>
               </Notice>
             )}
@@ -947,9 +989,9 @@ export default function CitizenDashboard() {
           {/* 3. Where */}
           <section className="space-y-3">
             <div className="flex items-center justify-between gap-3">
-              <p className={cx(labelClass, 'mb-0')}>3. Where is it?</p>
+              <p className={cx(labelClass, 'mb-0')}>{t('3. Where is it?')}</p>
               <button onClick={handleAutoLocate} type="button" className={btn.secondary}>
-                <Navigation className="h-4 w-4" /> Use my location
+                <Navigation className="h-4 w-4" /> {t('Use my location')}
               </button>
             </div>
             <div className="h-48 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
@@ -966,42 +1008,45 @@ export default function CitizenDashboard() {
               />
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              {locationChosen ? `Tap the map to move the pin. ${latitude.toFixed(5)}, ${longitude.toFixed(5)}` : 'Use your location, or tap the exact spot on the map.'}
-              {gpsAccuracy ? ` (accurate to about ${Math.round(gpsAccuracy)} m)` : ''}
+              {locationChosen ? `${t('Tap the map to move the pin.')} ${latitude.toFixed(5)}, ${longitude.toFixed(5)}` : t('Use your location, or tap the exact spot on the map.')}
+              {gpsAccuracy ? ` ${t('(accurate to about {n} m)', { n: Math.round(gpsAccuracy) })}` : ''}
             </p>
             <input
               type="text"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
-              placeholder="Street or landmark, e.g. 12th Main Road, near Metro Pillar 140"
-              aria-label="Street address or landmark"
+              placeholder={t('Street or landmark, e.g. 12th Main Road, near Metro Pillar 140')}
+              aria-label={t('Street address or landmark')}
               className={inputClass}
             />
           </section>
 
           {isDuplicateChecking && (
-            <p className="flex items-center gap-2 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" /> Looking for similar reports nearby</p>
+            <p className="flex items-center gap-2 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" /> {t('Looking for similar reports nearby')}</p>
           )}
           {duplicateWarning && (
-            <Notice tone="amber" title={duplicateWarning.is_duplicate ? 'This looks like an issue that is already reported' : 'Is this the same issue?'}>
-              {duplicateWarning.parent_category}, complaint #{duplicateWarning.duplicate_of_id}, reported nearby by{' '}
-              {duplicateWarning.impact_count} {duplicateWarning.impact_count === 1 ? 'person' : 'people'} and now{' '}
-              {(duplicateWarning.parent_status || 'Registered').toLowerCase()}.
-              Adding your report shows how many people are affected, and you still get your own reference number.
+            <Notice tone="amber" title={t(duplicateWarning.is_duplicate ? 'This looks like an issue that is already reported' : 'Is this the same issue?')}>
+              {t('{category}, complaint #{id}. Status: {status}. Reported by: {people}.', {
+                category: t(duplicateWarning.parent_category || ''),
+                id: duplicateWarning.duplicate_of_id,
+                status: t(duplicateWarning.parent_status || 'Registered'),
+                people: (duplicateWarning.impact_count || 1) === 1 ? t('1 person') : t('{n} people', { n: duplicateWarning.impact_count }),
+              })}{' '}
+              {t('Adding your report shows how many people are affected, and you still get your own reference number.')}
             </Notice>
           )}
 
-          <Disclosure title="More options">
-            <label htmlFor="category" className={labelClass}>Category</label>
+          <Disclosure title={t('More options')}>
+            <label htmlFor="category" className={labelClass}>{t('Category')}</label>
             <select id="category" value={selectedCategoryId} onChange={(e) => setSelectedCategoryId(e.target.value)} className={cx(inputClass, 'mb-4')}>
-              <option value="auto">Choose for me{aiPreview?.predicted_category_name ? ` (${aiPreview.predicted_category_name})` : ''}</option>
+              <option value="auto">{t('Choose for me')}{aiPreview?.predicted_category_name ? ` (${t(aiPreview.predicted_category_name)})` : ''}</option>
               {departments.map((d) => (
-                <optgroup key={d.code} label={d.name}>
-                  {d.categories.map((cat: any) => <option key={cat.id} value={cat.id}>{cat.name}</option>)}
+                <optgroup key={d.code} label={t(d.name)}>
+                  {d.categories.map((cat: any) => <option key={cat.id} value={cat.id}>{t(cat.name)}</option>)}
                 </optgroup>
               ))}
             </select>
-            <label htmlFor="language" className={labelClass}>Language of your description</label>
+            <label htmlFor="language" className={labelClass}>{t('Language of your description')}</label>
             <select id="language" value={language} onChange={(e) => setLanguage(e.target.value)} className={inputClass}>
               <option value="Kannada">ಕನ್ನಡ (Kannada)</option>
               <option value="English">English</option>
@@ -1015,15 +1060,15 @@ export default function CitizenDashboard() {
       <Modal
         open={isVerifyModalOpen && !!verifyComplaint}
         onClose={() => setIsVerifyModalOpen(false)}
-        title="Has this been fixed?"
-        subtitle={verifyComplaint ? `Complaint #${verifyComplaint.id} — ${verifyComplaint.category_name}` : undefined}
+        title={t('Has this been fixed?')}
+        subtitle={verifyComplaint ? `${t('Complaint #{id}', { id: verifyComplaint.id })} — ${t(verifyComplaint.category_name)}` : undefined}
         footer={
           <div className="flex flex-col gap-2 sm:flex-row">
             <button onClick={() => handleVerifyResolution(true)} disabled={isVerifying} className={cx(btn.success, 'flex-1')}>
-              <ThumbsUp className="h-4 w-4" /> Yes, close it
+              <ThumbsUp className="h-4 w-4" /> {t('Yes, close it')}
             </button>
             <button onClick={() => handleVerifyResolution(false)} disabled={isVerifying} className={cx(btn.danger, 'flex-1')}>
-              <ThumbsDown className="h-4 w-4" /> No, reopen
+              <ThumbsDown className="h-4 w-4" /> {t('No, reopen')}
             </button>
           </div>
         }
@@ -1033,19 +1078,19 @@ export default function CitizenDashboard() {
             <BeforeAfter
               before={getReportingImages(verifyComplaint)[0]?.image_url}
               after={getResolutionImages(verifyComplaint)[0]?.image_url}
-              onOpen={(img) => setPreviewImage({ ...img, subtitle: `Complaint #${verifyComplaint.id}` })}
+              onOpen={(img) => setPreviewImage({ ...img, subtitle: t('Complaint #{id}', { id: verifyComplaint.id }) })}
             />
             <div>
-              <p className={labelClass}>How well was it handled?</p>
+              <p className={labelClass}>{t('How well was it handled?')}</p>
               <StarPicker value={feedbackRating} onChange={setFeedbackRating} />
             </div>
             <div>
-              <label htmlFor="remarks" className={labelClass}>Comments <span className="font-normal text-slate-500">(optional)</span></label>
+              <label htmlFor="remarks" className={labelClass}>{t('Comments')} <span className="font-normal text-slate-500">{t('(optional)')}</span></label>
               <textarea
                 id="remarks"
                 value={feedbackRemarks}
                 onChange={(e) => setFeedbackRemarks(e.target.value)}
-                placeholder="Anything the department should know"
+                placeholder={t('Anything the department should know')}
                 className={cx(inputClass, 'resize-none')}
                 rows={2}
               />
@@ -1058,15 +1103,15 @@ export default function CitizenDashboard() {
       <Modal
         open={!!duplicateResultModal}
         onClose={() => setDuplicateResultModal(null)}
-        title="Your report was added to an existing complaint"
-        subtitle="Another citizen reported this issue first, so both reports are handled together."
+        title={t('Your report was added to an existing complaint')}
+        subtitle={t('Another citizen reported this issue first, so both reports are handled together.')}
         footer={
           <div className="flex gap-2">
             <button
               onClick={() => setDuplicateResultModal(null)}
               className={cx(btn.primary, 'flex-1')}
             >
-              View progress
+              {t('View progress')}
             </button>
           </div>
         }
@@ -1074,12 +1119,12 @@ export default function CitizenDashboard() {
         {duplicateResultModal && (
           <div className="space-y-5">
             <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-              <Field label="Your reference">#{duplicateResultModal.child_report_id || duplicateResultModal.id}</Field>
-              <Field label="Shared complaint">#{duplicateResultModal.parent_complaint_id || duplicateResultModal.duplicate_of_complaint_id}</Field>
-              <Field label="Status"><StatusBadge status={duplicateResultModal.parent_status || duplicateResultModal.status} /></Field>
-              <Field label="Category">{duplicateResultModal.category_name}</Field>
-              <Field label="Location">{duplicateResultModal.location_address || 'Nearby'}</Field>
-              <Field label="Total reports">{duplicateResultModal.impact_count || 1}</Field>
+              <Field label={t('Your reference')}>#{duplicateResultModal.child_report_id || duplicateResultModal.id}</Field>
+              <Field label={t('Shared complaint')}>#{duplicateResultModal.parent_complaint_id || duplicateResultModal.duplicate_of_complaint_id}</Field>
+              <Field label={t('Status')}><StatusBadge status={duplicateResultModal.parent_status || duplicateResultModal.status} /></Field>
+              <Field label={t('Category')}>{t(duplicateResultModal.category_name)}</Field>
+              <Field label={t('Location')}>{duplicateResultModal.location_address || t('Nearby')}</Field>
+              <Field label={t('Total reports')}>{duplicateResultModal.impact_count || 1}</Field>
             </dl>
             <ProgressSteps
               status={duplicateResultModal.parent_status || duplicateResultModal.status}

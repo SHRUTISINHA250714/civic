@@ -359,7 +359,7 @@ def verify_complaint_evidence(
             )
         elif sem_status == "MISMATCH":
             if specific_reason:
-                mismatch_message = f"{specific_reason}. Please upload a photo that matches your complaint."
+                mismatch_message = f"{specific_reason.rstrip('.')}. Please upload a photo that matches your complaint."
             elif img_category:
                 mismatch_message = (
                     f"Uploaded image depicts '{img_category}', which does not match your complaint description "
@@ -866,7 +866,7 @@ def raise_complaint(
             img_category = evidence_data.get("image_category")
 
             if specific_reason:
-                err_detail = f"Evidence verification failed: {specific_reason}. Please upload a photo that matches your complaint."
+                err_detail = f"Evidence verification failed: {specific_reason.rstrip('.')}. Please upload a photo that matches your complaint."
             elif img_category:
                 err_detail = (
                     f"Evidence verification failed: Uploaded image does not match the complaint description. "
@@ -1333,6 +1333,13 @@ def update_complaint_status(
             raise HTTPException(status_code=403, detail="Unauthorized")
         if new_status != "Closed":
             raise HTTPException(status_code=400, detail="Citizens can only transition status to 'Closed'")
+        # Withdrawing also closes linked reports, so it must not decide for the other people.
+        if old_status != "Resolved" and db.query(Complaint.id).filter(
+            Complaint.duplicate_of_complaint_id == complaint.id,
+            Complaint.citizen_id != current_user.id,
+            Complaint.status != "Closed",
+        ).first():
+            raise HTTPException(status_code=400, detail="Other people have reported this problem too, so it stays open until the work is done.")
 
     elif current_user.role.name == "Officer":
         officer = db.query(Officer).filter(Officer.user_id == current_user.id).first()
@@ -1340,9 +1347,10 @@ def update_complaint_status(
             raise HTTPException(status_code=403, detail="Unauthorized: Officer is not assigned to this complaint")
 
         valid_transitions = {
-            "Registered":  ["Accepted", "Closed"],
-            "Accepted":    ["In Progress", "Closed"],
-            "In Progress": ["Resolved", "Closed"],
+            # Never "Closed": only the citizen closes a complaint, after seeing proof of the work.
+            "Registered":  ["Accepted"],
+            "Accepted":    ["In Progress"],
+            "In Progress": ["Resolved"],
             "Reopened":    ["In Progress", "Resolved"],
             "Resolved":    [],
         }

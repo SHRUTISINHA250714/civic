@@ -27,6 +27,8 @@ A civic complaint system for Bengaluru. Citizens report a problem with a photo, 
 - Report by typing or speaking. A recording is turned into text that can be corrected before sending.
 - Get a warning if the photo does not seem to show the problem, and can still send it for an officer to decide.
 - Are asked "Is this the same issue?" when a similar complaint is already open nearby.
+- Use the site in English or Kannada.
+- Get updates in the app, and by email once it is set up.
 - Follow progress and the deadline, then confirm the fix with a rating or reopen the complaint.
 
 **Officers**

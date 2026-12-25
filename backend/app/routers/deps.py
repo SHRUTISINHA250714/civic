@@ -12,6 +12,13 @@ oauth2_scheme = OAuth2PasswordBearer(
     tokenUrl=f"{settings.API_V1_STR}/auth/login"
 )
 
+INACTIVE_OFFICER = "This officer account is inactive. Please contact an administrator."
+
+
+def is_inactive_officer(user: User) -> bool:
+    return bool(user.officer_profile and user.officer_profile.status == "Inactive")
+
+
 def get_current_user(
     db: Session = Depends(get_db),
     token: str = Depends(oauth2_scheme)
@@ -33,12 +40,12 @@ def get_current_user(
         raise credentials_exception
         
     try:
-        user = db.query(User).options(joinedload(User.role)).filter(User.email == token_data.email).first()
+        user = db.query(User).options(joinedload(User.role), joinedload(User.officer_profile)).filter(User.email == token_data.email).first()
     except Exception:
         # Transient connection drop (e.g. Neon wakeup / reconnect)
         try:
             db.rollback()
-            user = db.query(User).options(joinedload(User.role)).filter(User.email == token_data.email).first()
+            user = db.query(User).options(joinedload(User.role), joinedload(User.officer_profile)).filter(User.email == token_data.email).first()
         except Exception:
             raise credentials_exception
 
@@ -54,6 +61,9 @@ def get_current_active_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Inactive or suspended user"
         )
+    if is_inactive_officer(current_user):
+        # 401 ends the session in the browser, so access stops at once and not when the token expires.
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INACTIVE_OFFICER)
     return current_user
 
 def get_current_citizen(

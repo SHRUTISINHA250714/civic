@@ -64,6 +64,9 @@ Start the API and website as described in [README.md](README.md). The seed scrip
 
 Expect: a message naming BBMP, the complaint at stage 2 of 6, and a deadline.
 
+### Citizen: Kannada
+Choose **ಕನ್ನಡ** at the top of any public or citizen page. The choice is remembered on that device.
+
 ### Citizen: a photo that does not match
 Describe a pothole but attach a photo of garbage.
 
@@ -90,7 +93,7 @@ Expect: the citizen gets a notification and sees the before and after photos.
 1. **Map:** try the filters and select a marker.
 2. **Forecasts:** check the 14-day chart and the risk of a long delay for a ward.
 3. **Routing rules:** change a category's default priority. It applies to new complaints.
-4. **Officers:** add an officer, sign in with that account, then set it inactive. It gets no new complaints.
+4. **Officers:** add an officer, sign in with that account, then set it inactive. The officer is signed out and cannot sign in again, and their open complaints move to colleagues on duty.
 
 ## 3. Which department?
 
@@ -114,6 +117,9 @@ Expect: the citizen gets a notification and sees the before and after photos.
 | An officer opens another department's complaint | Refused |
 | A citizen opens someone else's complaint | Refused, unless their reports are linked |
 | A citizen marks a complaint as resolved | Refused |
+| An officer sets a complaint to Closed through the API | Refused |
+| A citizen withdraws a complaint that others have joined | Refused |
+| An inactive officer signs in | "This officer account is inactive" |
 | Registering as an officer or administrator | Not possible |
 | Uploading a file that is not an image as the photo | "The photo is corrupted or unreadable" |
 | Sending a silent recording | "We could not hear any speech" |
@@ -126,3 +132,4 @@ Expect: the citizen gets a notification and sees the before and after photos.
 2. The website opens and each role can sign in.
 3. A recording is turned into text, and a photo check gives an answer.
 4. Photos on older complaints load.
+5. If email is set up, `/health` shows `"email": true`. Register with a real address, confirm it, submit a complaint and check that the update arrives.

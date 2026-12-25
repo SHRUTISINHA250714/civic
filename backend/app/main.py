@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
 from backend.app.routers import auth, complaints, dashboard, notifications, officers, predictive
-from backend.app.services import ai_gateway, storage
+from backend.app.services import ai_gateway, email, storage
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -59,4 +59,5 @@ def health(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1"))
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Database unavailable")
-    return {"status": "ok", "ai_providers": ai_gateway.configured(), "storage": settings.STORAGE_BACKEND}
+    return {"status": "ok", "ai_providers": ai_gateway.configured(), "storage": settings.STORAGE_BACKEND,
+            "email": email.enabled()}

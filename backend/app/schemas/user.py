@@ -23,6 +23,15 @@ class UserLogin(BaseModel):
     email: EmailStr
     password: str
 
+class EmailRequest(BaseModel):
+    email: EmailStr
+
+class LinkToken(BaseModel):
+    token: str = Field(max_length=1000)
+
+class PasswordReset(LinkToken):
+    password: str = Field(min_length=8, max_length=72)
+
 class ProfileEdit(BaseModel):
     name: Optional[str] = None
     phone: Optional[str] = None
@@ -33,6 +42,7 @@ class UserResponse(UserBase):
     role_id: int
     role: RoleResponse
     status: str
+    email_confirmed: bool = False
     created_at: datetime
     
     class Config:

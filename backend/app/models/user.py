@@ -21,10 +21,15 @@ class User(Base):
     role_id = Column(Integer, ForeignKey("roles.id"), nullable=False)
     phone = Column(String, nullable=True)
     status = Column(String, default="Active")  # Active, Suspended
+    email_verified_at = Column(DateTime, nullable=True)  # updates are emailed only to confirmed addresses
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
     role = relationship("Role", back_populates="users")
+    @property
+    def email_confirmed(self) -> bool:
+        return self.email_verified_at is not None
+
     officer_profile = relationship("Officer", back_populates="user", uselist=False)
     complaints = relationship("Complaint", back_populates="citizen", foreign_keys="Complaint.citizen_id")
     notifications = relationship("Notification", back_populates="user")

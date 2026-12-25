@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+/* Kannada letters stack below the line, so headings need more room between lines. */
+html[lang="kn"] :is(h1, h2, h3) {
+  line-height: 1.4;
+  letter-spacing: normal;
+}
+
 @layer base {
   :root {
     --background: 220 33% 98%;

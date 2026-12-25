@@ -1,12 +1,14 @@
+from collections import Counter
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from backend.app.core.database import get_db
 from backend.app.models.user import User, Officer, Role
 from backend.app.models.department import Department
-from backend.app.models.complaint import ComplaintCategory
+from backend.app.models.complaint import Complaint, ComplaintCategory, ComplaintStatusHistory, Notification
 from backend.app.core.security import get_password_hash
 from backend.app.schemas.user import OfficerCreate, OfficerResponse, UserResponse
 from backend.app.schemas.department import DepartmentResponse, ComplaintCategoryResponse, RoutingRuleUpdate
@@ -116,8 +118,41 @@ def update_officer_status(
         raise HTTPException(status_code=400, detail="Invalid status value. Must be 'On Duty', 'Active', or 'Inactive'.")
         
     off.status = new_status
+    message = f"Officer status updated to '{new_status}' successfully."
+    if new_status == "Inactive":
+        moved, left = hand_over(db, off, current_user)
+        if moved:
+            message += f" {moved} open complaint(s) moved to other officers."
+        if left:
+            message += f" {left} open complaint(s) have no other officer on duty in this department."
     db.commit()
-    return {"message": f"Officer status updated to '{new_status}' successfully."}
+    return {"message": message}
+
+
+def hand_over(db: Session, officer: Officer, admin: User) -> Tuple[int, int]:
+    """Shares an officer's open complaints among on-duty colleagues. Returns (moved, left behind)."""
+    open_statuses = ["Registered", "Accepted", "In Progress", "Reopened"]
+    complaints = db.query(Complaint).filter(
+        Complaint.assigned_officer_id == officer.id, Complaint.status.in_(open_statuses)).order_by(Complaint.id).all()
+    colleagues = db.query(Officer).options(joinedload(Officer.user)).filter(
+        Officer.department_id == officer.department_id, Officer.status == "On Duty", Officer.id != officer.id).all()
+    if not colleagues:
+        return 0, len(complaints)
+    load = {c.id: 0 for c in colleagues}
+    load.update(db.query(Complaint.assigned_officer_id, func.count(Complaint.id)).filter(
+        Complaint.assigned_officer_id.in_(list(load)), Complaint.status.in_(open_statuses),
+    ).group_by(Complaint.assigned_officer_id).all())
+    received = Counter()
+    for complaint in complaints:
+        colleague = min(colleagues, key=lambda c: load[c.id])
+        complaint.assigned_officer_id = colleague.id
+        load[colleague.id] += 1
+        received[colleague.user_id] += 1
+        db.add(ComplaintStatusHistory(complaint_id=complaint.id, status=complaint.status, changed_by_user_id=admin.id,
+                                      remarks=f"Reassigned to Officer {colleague.user.name}."))
+    for user_id, count in received.items():
+        db.add(Notification(user_id=user_id, message=f"{count} open complaint(s) were handed over to you from another officer."))
+    return len(complaints), 0
 
 @router.get("/citizens", response_model=List[UserResponse])
 def list_citizens(db: Session = Depends(get_db), current_user: User = Depends(get_current_admin)):

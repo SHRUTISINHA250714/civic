@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { Loader2 } from 'lucide-react';
 import { api } from '@/lib/api';
+import { useLang } from '@/lib/i18n';
 import { toast } from 'sonner';
 import { AuthShell, PasswordField, TextField } from '@/components/AuthShell';
 import { Card, btn } from '@/components/ui';
@@ -19,18 +20,23 @@ const DEMO_ACCOUNTS = [
 
 export default function LoginPage() {
   const router = useRouter();
+  const { t } = useLang();
+  const [canReset, setCanReset] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).has('expired')) toast.info('Your session has ended. Please sign in again.');
+    if (new URLSearchParams(window.location.search).has('expired')) toast.info(t('Your session has ended. Please sign in again.'));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => { api.status().then((s) => setCanReset(!!s.email)); }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !password) {
-      toast.error('Please enter email and password');
+      toast.error(t('Please enter email and password'));
       return;
     }
 
@@ -41,10 +47,10 @@ export default function LoginPage() {
       formData.append('password', password);
 
       const res = await api.login(formData);
-      toast.success(`Welcome back, ${res.name}`);
+      toast.success(t('Welcome back, {name}', { name: res.name }));
       router.push(`/${res.role.toLowerCase()}/dashboard`);
     } catch (err: any) {
-      toast.error(err.message || 'Invalid credentials. Please try again.');
+      toast.error(t(err.message || 'Invalid credentials. Please try again.'));
     } finally {
       setIsLoading(false);
     }
@@ -52,8 +58,8 @@ export default function LoginPage() {
 
   return (
     <AuthShell
-      title="Sign in"
-      subtitle={<>New here? <Link href="/register" className="font-medium text-blue-600 hover:underline dark:text-blue-400">Create a citizen account</Link></>}
+      title={t('Sign in')}
+      subtitle={<>{t('New here?')} <Link href="/register" className="font-medium text-blue-600 hover:underline dark:text-blue-400">{t('Create a citizen account')}</Link></>}
       footer={SHOW_DEMO && (
         <Card className="p-4">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Demo accounts: click to fill in the email</p>
@@ -76,17 +82,20 @@ export default function LoginPage() {
     >
       <form className="space-y-4" onSubmit={handleSubmit}>
         <TextField
-          id="email" label="Email" type="email" required autoComplete="email"
+          id="email" label={t('Email')} type="email" required autoComplete="email"
           value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com"
         />
         <PasswordField
-          id="password" label="Password" required autoComplete="current-password"
+          id="password" label={t('Password')} required autoComplete="current-password"
           value={password} onChange={(e) => setPassword(e.target.value)}
         />
         <button type="submit" disabled={isLoading} className={`${btn.primary} w-full py-2.5`}>
           {isLoading && <Loader2 className="h-4 w-4 animate-spin" />}
-          Sign in
+          {t('Sign in')}
         </button>
+        {canReset && (
+          <Link href="/forgot-password" className="block text-center text-sm font-medium text-blue-600 hover:underline dark:text-blue-400">{t('Forgot your password?')}</Link>
+        )}
       </form>
     </AuthShell>
   );

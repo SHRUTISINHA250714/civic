@@ -13,6 +13,8 @@ import { ReactNode, useEffect } from 'react';
 import Link from 'next/link';
 import { Building2, ChevronDown, LogOut, X } from 'lucide-react';
 import { getDirectStaticUrl, getMediaUrl } from '@/lib/api';
+import { dateLocale, useLang } from '@/lib/i18n';
+import { LangToggle } from '@/components/LangToggle';
 import { NotificationBell } from '@/components/NotificationBell';
 
 export function cx(...parts: Array<string | false | null | undefined>) {
@@ -70,13 +72,13 @@ export function priorityTone(priority?: string): Tone {
 }
 
 // ── Brand & header ──────────────────────────────────────────────────────────
-export function Logo({ subtitle }: { subtitle?: string }) {
+export function Logo({ subtitle, compact = false }: { subtitle?: string; compact?: boolean }) {
   return (
     <Link href="/" className="flex items-center gap-2.5">
-      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-600 text-white">
+      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-white">
         <Building2 className="h-5 w-5" />
       </span>
-      <span className="leading-tight">
+      <span className={cx('leading-tight', compact && 'max-[430px]:hidden')}>
         <span className="block text-base font-semibold tracking-tight text-slate-900 dark:text-white">CivicAI</span>
         {subtitle && <span className="block text-xs text-slate-500 dark:text-slate-400">{subtitle}</span>}
       </span>
@@ -87,22 +89,25 @@ export function Logo({ subtitle }: { subtitle?: string }) {
 export function AppHeader({
   portal, userName, onLogout, onOpenComplaint, children,
 }: { portal: string; userName?: string; onLogout: () => void; onOpenComplaint?: (id: number) => void; children?: ReactNode }) {
+  const { t } = useLang();
   return (
     <header className="sticky top-0 z-20 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
       <div className="mx-auto flex h-16 w-full max-w-7xl items-center justify-between gap-4 px-4 md:px-6">
-        <Logo subtitle={portal} />
-        <div className="flex items-center gap-3">
+        <Logo subtitle={t(portal)} compact />
+        <div className="flex items-center gap-2 sm:gap-3">
           {children}
+          <LangToggle compact />
           {userName && <NotificationBell onOpenComplaint={onOpenComplaint} />}
           {userName && (
-            <span className="hidden text-sm text-slate-600 dark:text-slate-300 sm:block">{userName}</span>
+            <span className="hidden text-sm text-slate-600 dark:text-slate-300 md:block">{userName}</span>
           )}
           <button
             onClick={onLogout}
+            aria-label={t('Sign out')}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
             <LogOut className="h-4 w-4" />
-            <span className="hidden sm:inline">Sign out</span>
+            <span className="hidden sm:inline">{t('Sign out')}</span>
           </button>
         </div>
       </div>
@@ -152,11 +157,13 @@ export function Badge({ tone = 'neutral', children, className }: { tone?: Tone; 
 }
 
 export function StatusBadge({ status }: { status: string }) {
-  return <Badge tone={statusTone(status)}>{status}</Badge>;
+  const { t } = useLang();
+  return <Badge tone={statusTone(status)}>{t(status)}</Badge>;
 }
 
 export function PriorityBadge({ priority }: { priority: string }) {
-  return <Badge tone={priorityTone(priority)}>{priority}</Badge>;
+  const { t } = useLang();
+  return <Badge tone={priorityTone(priority)}>{t(priority)}</Badge>;
 }
 
 /** Inline notice. Use sparingly: one per situation, never stacked for decoration. */
@@ -265,6 +272,7 @@ export const labelClass = 'mb-1.5 block text-sm font-medium text-slate-700 dark:
  * `compact` drops the bar caption for use inside list rows.
  */
 export function SlaMeter({ sla, status, compact = false }: { sla: any; status?: string; compact?: boolean }) {
+  const { t } = useLang();
   if (!sla) return null;
   const done = status === 'Resolved' || status === 'Closed';
   const breached = sla.is_breached || sla.sla_status === 'Breached';
@@ -273,7 +281,7 @@ export function SlaMeter({ sla, status, compact = false }: { sla: any; status?: 
     const within = (sla.resolution_sla_status || (breached ? 'Breached SLA' : 'Resolved within SLA')) === 'Resolved within SLA';
     return (
       <p className={cx('text-xs font-medium', within ? TONE_TEXT.green : TONE_TEXT.red)}>
-        {within ? 'Resolved within SLA' : 'Resolved after SLA deadline'}
+        {t(within ? 'Resolved within SLA' : 'Resolved after SLA deadline')}
       </p>
     );
   }
@@ -287,16 +295,16 @@ export function SlaMeter({ sla, status, compact = false }: { sla: any; status?: 
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2 text-xs">
-        <span className={cx('font-medium', TONE_TEXT[tone])}>{label}</span>
-        {sla.time_remaining_str && <span className="truncate text-slate-500 dark:text-slate-400">{sla.time_remaining_str}</span>}
+        <span className={cx('font-medium', TONE_TEXT[tone])}>{t(label)}</span>
+        {sla.time_remaining_str && <span className="truncate text-slate-500 dark:text-slate-400">{t(sla.time_remaining_str)}</span>}
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
         <div className={cx('h-full rounded-full transition-all', bar)} style={{ width: `${pct}%` }} />
       </div>
       {!compact && sla.sla_duration_str && (
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Target {sla.sla_duration_str}
-          {sla.sla_deadline && ` · due ${parseDate(sla.sla_deadline).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}`}
+          {t('Target {time}', { time: t(sla.sla_duration_str) })}
+          {sla.sla_deadline && ` · ${t('due {date}', { date: formatDateTime(sla.sla_deadline) })}`}
         </p>
       )}
     </div>
@@ -314,9 +322,10 @@ const DECISION: Record<string, { label: string; tone: Tone }> = {
 
 /** A single badge that summarises the whole evidence pipeline outcome. */
 export function EvidenceBadge({ check }: { check: any }) {
+  const { t } = useLang();
   if (!check) return null;
   const d = DECISION[check.verification_decision] || DECISION.MANUAL_REVIEW;
-  return <Badge tone={d.tone}>{d.label}</Badge>;
+  return <Badge tone={d.tone}>{t(d.label)}</Badge>;
 }
 
 export function evidenceDecision(check: any) {
@@ -353,6 +362,7 @@ export function Modal({
   open: boolean; onClose: () => void; title: string; subtitle?: ReactNode;
   children: ReactNode; footer?: ReactNode; size?: 'sm' | 'md' | 'lg';
 }) {
+  const { t } = useLang();
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -376,7 +386,7 @@ export function Modal({
             <h2 className="text-lg font-semibold text-slate-900 dark:text-white">{title}</h2>
             {subtitle && <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">{subtitle}</p>}
           </div>
-          <button onClick={onClose} aria-label="Close" className="cursor-pointer rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800">
+          <button onClick={onClose} aria-label={t('Close')} className="cursor-pointer rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -388,6 +398,7 @@ export function Modal({
 }
 
 export function Lightbox({ image, onClose }: { image: { url: string; title: string; subtitle?: string } | null; onClose: () => void }) {
+  const { t } = useLang();
   useEffect(() => {
     if (!image) return;
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -403,7 +414,7 @@ export function Lightbox({ image, onClose }: { image: { url: string; title: stri
           <p className="text-sm font-medium">{image.title}</p>
           {image.subtitle && <p className="text-xs text-slate-400">{image.subtitle}</p>}
         </div>
-        <button onClick={onClose} aria-label="Close" className="cursor-pointer rounded-lg p-2 text-slate-300 hover:bg-white/10">
+        <button onClick={onClose} aria-label={t('Close')} className="cursor-pointer rounded-lg p-2 text-slate-300 hover:bg-white/10">
           <X className="h-5 w-5" />
         </button>
       </div>
@@ -418,6 +429,7 @@ export function Lightbox({ image, onClose }: { image: { url: string; title: stri
 export function BeforeAfter({
   before, after, onOpen,
 }: { before?: string | null; after?: string | null; onOpen: (img: { url: string; title: string }) => void }) {
+  const { t } = useLang();
   const cell = (url: string | null | undefined, label: string, empty: string) => (
     <figure className="min-w-0">
       <figcaption className="mb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">{label}</figcaption>
@@ -437,8 +449,8 @@ export function BeforeAfter({
   );
   return (
     <div className="grid grid-cols-2 gap-3">
-      {cell(before, 'Before — reported', 'No photo submitted')}
-      {cell(after, 'After — officer’s work', 'No proof photo attached')}
+      {cell(before, t('Before — reported'), t('No photo submitted'))}
+      {cell(after, t('After — officer’s work'), t('No proof photo attached'))}
     </div>
   );
 }
@@ -459,20 +471,21 @@ export function languageName(code?: string | null) {
 
 export function formatDate(value?: string | null) {
   if (!value) return '';
-  return parseDate(value).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
+  return parseDate(value).toLocaleDateString(dateLocale(), { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 export function formatDateTime(value?: string | null) {
   if (!value) return '';
-  return parseDate(value).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return parseDate(value).toLocaleString(dateLocale(), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 export function LoadMore({ list }: { list: { hasMore: boolean; loading: boolean; loadMore: () => void; items: any[]; total: number } }) {
+  const { t } = useLang();
   if (!list.hasMore) return null;
   return (
     <div className="border-t border-slate-100 p-3 text-center dark:border-slate-800">
       <button onClick={list.loadMore} disabled={list.loading} className={btn.ghost}>
-        {list.loading ? 'Loading' : `Show more (${list.items.length} of ${list.total})`}
+        {list.loading ? t('Loading') : t('Show more ({shown} of {total})', { shown: list.items.length, total: list.total })}
       </button>
     </div>
   );

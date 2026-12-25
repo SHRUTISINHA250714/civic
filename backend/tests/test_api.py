@@ -24,7 +24,9 @@ if not any(host in settings.SQLALCHEMY_DATABASE_URI for host in ("@localhost", "
 from backend.app.core.database import SessionLocal
 from backend.app.main import app
 from backend.app.models.complaint import Complaint, Notification
+from backend.app.models.department import Department
 from backend.app.models.system import MediaFile, RateLimit, ScheduledJob
+from backend.app.services import email as mailer
 from backend.app.services import predictive
 from backend.app.services.ai import classify_complaint_structured
 
@@ -341,3 +343,147 @@ ROUTING_CASES = json.load(open(os.path.join(os.path.dirname(__file__), "routing_
 def test_complaints_reach_the_right_department(text, department):
     result = classify_complaint_structured(text)
     assert department in (result["agency"], result["secondary_agency"]), result
+
+
+# ── Closing, inactive officers and email ─────────────────────────────────────
+@pytest.fixture
+def new_officer(admin):
+    """A fresh BBMP officer: (headers, officer id, email)."""
+    email = f"officer{random.random()}@example.com"
+    with SessionLocal() as db:
+        department = db.query(Department).filter(Department.code == "BBMP").one().id
+    made = client.post(f"{API}/admin-control/officers", headers=admin, json={
+        "name": "New Officer", "email": email, "password": "long-enough", "department_id": department})
+    assert made.status_code == 201, made.text
+    yield login(email, "long-enough"), made.json()["id"], email
+    set_officer(admin, made.json()["id"], "Inactive")
+
+
+def set_officer(admin, officer_id, status):
+    reply = client.put(f"{API}/admin-control/officers/{officer_id}/status", headers=admin, json={"status": status})
+    assert reply.status_code == 200, reply.text
+    return reply.json()["message"]
+
+
+def set_status(headers, complaint_id, status):
+    return client.put(f"{API}/complaints/{complaint_id}/status", headers=headers, json={"status": status}).status_code
+
+
+def give(complaint_id, officer_id):
+    with SessionLocal() as db:
+        db.get(Complaint, complaint_id).assigned_officer_id = officer_id
+        db.commit()
+
+
+def test_officer_can_never_close_a_complaint(citizen, new_officer):
+    headers, officer_id, _ = new_officer
+    complaint = report(citizen).json()["id"]
+    give(complaint, officer_id)
+    for step in ("Accepted", "In Progress"):
+        assert set_status(headers, complaint, "Closed") == 400
+        assert set_status(headers, complaint, step) == 200
+    assert set_status(headers, complaint, "Closed") == 400
+
+
+def test_citizen_can_withdraw_only_a_report_nobody_shares(citizen, neighbour):
+    lat = 13.2 + random.random() / 100
+    shared = report(citizen, lat=lat).json()["id"]
+    linked = report(neighbour, lat=lat).json()
+    assert linked["duplicate_of_complaint_id"] == shared
+    assert set_status(citizen, shared, "Closed") == 400
+    assert set_status(neighbour, linked["id"], "Closed") == 200
+    assert set_status(citizen, shared, "Closed") == 200
+
+
+def test_inactive_officer_is_locked_out_and_work_is_handed_over(citizen, admin, new_officer):
+    headers, officer_id, email = new_officer
+    complaint = report(citizen).json()["id"]
+    give(complaint, officer_id)
+    assert client.get(f"{API}/auth/me", headers=headers).status_code == 200
+
+    assert "moved to other officers" in set_officer(admin, officer_id, "Inactive")
+    assert client.get(f"{API}/auth/me", headers=headers).status_code == 401
+    assert client.post(f"{API}/auth/login", data={"username": email, "password": "long-enough"}).status_code == 403
+    with SessionLocal() as db:
+        assert db.get(Complaint, complaint).assigned_officer_id not in (None, officer_id)
+
+    set_officer(admin, officer_id, "On Duty")
+    assert client.get(f"{API}/auth/me", headers=headers).status_code == 200
+
+
+@pytest.fixture
+def mail(monkeypatch):
+    """Email switched on, with a pretend server that collects what is sent."""
+    sent = []
+
+    class Server:
+        def __init__(self, *args, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        def login(self, *args): pass
+        def send_message(self, message): sent.append(message)
+
+    monkeypatch.setattr(settings, "SMTP_USER", "sender@test.invalid")
+    monkeypatch.setattr(settings, "SMTP_PASSWORD", "secret")
+    monkeypatch.setattr(mailer.smtplib, "SMTP_SSL", Server)
+    return sent
+
+
+def link_token(message):
+    return message.get_content().split("token=")[1].split()[0]
+
+
+def make_citizen():
+    email = f"person{random.random()}@mail.test-domain.org"
+    made = client.post(f"{API}/auth/register", json={"name": "Person", "email": email, "password": "long-enough"})
+    assert made.status_code == 201, made.text
+    return email
+
+
+def test_updates_are_emailed_only_after_the_address_is_confirmed(mail):
+    email = make_citizen()
+    headers = login(email, "long-enough")
+    token = link_token(mail.pop())
+    report(headers)
+    assert not mail
+
+    assert client.post(f"{API}/auth/confirm-email", json={"token": token}).status_code == 200
+    assert client.get(f"{API}/auth/me", headers=headers).json()["email_confirmed"] is True
+    report(headers)
+    assert mail and all(m["To"] == email for m in mail)
+
+
+def test_password_reset_link_works_once(mail):
+    email = make_citizen()
+    confirm = link_token(mail.pop())
+    assert client.post(f"{API}/auth/forgot-password", json={"email": email}).status_code == 200
+    token = link_token(mail.pop())
+    reset = lambda value: client.post(f"{API}/auth/reset-password", json={"token": value, "password": "another-one"})
+    assert reset(confirm).status_code == 400  # a link for one purpose does not work for another
+    assert client.get(f"{API}/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    assert reset(token).status_code == 200
+    assert reset(token).status_code == 400
+    login(email, "another-one")
+
+
+def test_forgot_password_does_not_reveal_accounts(mail):
+    known, unknown = (client.post(f"{API}/auth/forgot-password", json={"email": e})
+                      for e in (make_citizen(), "nobody@mail.test-domain.org"))
+    assert known.json() == unknown.json()
+
+
+def test_email_is_never_sent_to_demo_addresses(mail):
+    assert not mailer.send([("citizen@gmail.com", "x", "x"), ("officer.bbmp@civicai.gov.in", "x", "x")])
+    assert not mail
+
+
+def test_a_mail_failure_does_not_fail_the_request(mail, monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError("no connection")
+    monkeypatch.setattr(mailer.smtplib, "SMTP_SSL", broken)
+    make_citizen()
+
+
+def test_without_email_the_site_says_so():
+    assert client.get("/health").json()["email"] is False
+    assert client.post(f"{API}/auth/forgot-password", json={"email": "a@mail.test-domain.org"}).status_code == 503

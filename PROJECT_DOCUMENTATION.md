@@ -39,6 +39,8 @@ flowchart LR
 
 The hosted API runs in Vercel's `cle1` region, next to the database in AWS us-east-2.
 
+**Languages:** citizen pages switch between English and Kannada. The wording is in `frontend/src/lib/kannada.ts`, keyed by the English text. A missing text is shown in English.
+
 **How lists stay fast**
 - `GET /complaints` returns one page with only what a card shows. The full complaint loads when it is opened.
 - Dashboard numbers come from grouped queries instead of one query per row.
@@ -182,6 +184,9 @@ All paths start with `/api/v1`. Interactive documentation is at `/docs`.
 | `POST /auth/register` | Create a citizen account | Anyone |
 | `POST /auth/login` | Sign in | Anyone |
 | `GET /auth/me`, `PUT /auth/profile` | Own account | Signed in |
+| `POST /auth/forgot-password`, `/auth/reset-password` | Choose a new password by email | Anyone |
+| `POST /auth/send-confirmation` | Send a link to confirm the email address | Signed in |
+| `POST /auth/confirm-email` | Confirm it | Anyone with the link |
 | `GET /complaints` | A page of complaints, with search and tabs | Own, assigned, or all for administrators |
 | `POST /complaints` | Submit a complaint | Citizen |
 | `GET /complaints/{id}` | Full details | Those involved |
@@ -201,12 +206,16 @@ All paths start with `/api/v1`. Interactive documentation is at `/docs`.
 | `GET /predictive/overview`, `POST /predictive/estimate` | Forecasts and delay risk | Signed in |
 | `/admin-control/...` | Departments, routing, officers and citizens | Administrator |
 
-`GET /health` reports whether the database is reachable and which AI keys are set.
+`GET /health` reports whether the database is reachable, which AI keys are set and whether email is on. The public pages call it when they open, which also wakes the server.
 
 ## 11. Security and limits
 
 - Passwords are hashed with bcrypt. Sign-in lasts 24 hours.
 - Public registration creates citizens only. Administrators create officers.
+- An inactive officer cannot sign in, and an open session ends at the next request. Their open complaints move to on-duty colleagues in the same department, if there are any.
+- An officer can never close a complaint. The citizen closes it after seeing the proof, or withdraws a report that nobody else shares.
+- Confirmation links last 3 days. Password links last 30 minutes and work once.
+- Complaint updates are emailed only to confirmed addresses, never to the demo accounts.
 - When hosted, the API refuses to start with the default or a short `SECRET_KEY`.
 - Uploads are limited to 10 MB, must be real images or audio, and are renamed.
 
@@ -214,6 +223,7 @@ All paths start with `/api/v1`. Interactive documentation is at `/docs`.
 |---|---|
 | Sign in | 10 tries per account and 60 per address, every 5 minutes |
 | Register | 20 per address per hour |
+| Ask for a password link | 3 per account and 10 per address per hour |
 | Submit complaints | 20 per person per hour |
 | Speech to text | 20 per person per hour |
 | Photo checks | 40 per person per hour |
@@ -221,10 +231,10 @@ All paths start with `/api/v1`. Interactive documentation is at `/docs`.
 
 ## 12. Known limitations
 
-- Notifications appear only inside the app. No SMS, email or WhatsApp is sent.
-- Registration does not confirm the email address or phone number, and there is no "forgot password".
-- An officer set to inactive gets no new complaints but can still sign in.
+- Email needs an SMTP account (`SMTP_USER` and `SMTP_PASSWORD`). Until it is set, notifications appear only inside the app and there is no "forgot password". SMS and WhatsApp are not supported.
+- Phone numbers are not confirmed.
 - Officers are assigned by department and workload, not by ward or distance.
-- The API lets an assigned officer set a complaint to Closed without proof or the citizen's approval, although the website offers no button for it.
+- Escalation levels are labels and notices. There is no separate login for senior officers.
+- Officer and administrator pages are in English only. On citizen pages, complaint texts, officers' notes and the AI's explanations stay in the language they were written in.
 - Photos and recordings can be opened by anyone who has their link. The names are random and not listed anywhere.
 - Speech to text can misspell Kannada words, so citizens should read the text before sending.
